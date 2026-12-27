@@ -1,0 +1,65 @@
+[workspace]
+members = [
+    ".",
+    "crates/libretrans-core",
+    "crates/libretrans-default",
+    "crates/libretrans-alt-sherpa-qnn",
+    "crates/libretrans-alt-hymt-llamacpp",
+    "crates/libretrans-alt-litert-gemma",
+    "crates/libretrans-alt-hibiki-s2s",
+    "crates/libretrans-alt-sme2-executorch",
+    "crates/libretrans-android-jni",
+    "crates/libretrans-ios-ffi",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[workspace.dependencies]
+libretrans-core = { path = "crates/libretrans-core" }
+libretrans-default = { path = "crates/libretrans-default" }
+libretrans-alt-sherpa-qnn = { path = "crates/libretrans-alt-sherpa-qnn" }
+libretrans-alt-hymt-llamacpp = { path = "crates/libretrans-alt-hymt-llamacpp" }
+libretrans-alt-litert-gemma = { path = "crates/libretrans-alt-litert-gemma" }
+libretrans-alt-hibiki-s2s = { path = "crates/libretrans-alt-hibiki-s2s" }
+libretrans-alt-sme2-executorch = { path = "crates/libretrans-alt-sme2-executorch" }
+
+[package]
+name = "libretrans"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+alt-sherpa-qnn = ["dep:libretrans-alt-sherpa-qnn"]
+alt-hymt-llamacpp = ["dep:libretrans-alt-hymt-llamacpp"]
+alt-litert-gemma = ["dep:libretrans-alt-litert-gemma"]
+alt-hibiki-s2s = ["dep:libretrans-alt-hibiki-s2s"]
+alt-sme2-executorch = ["dep:libretrans-alt-sme2-executorch"]
+all-alternatives = [
+    "alt-sherpa-qnn",
+    "alt-hymt-llamacpp",
+    "alt-litert-gemma",
+    "alt-hibiki-s2s",
+    "alt-sme2-executorch",
+]
+
+[dependencies]
+libretrans-core = { workspace = true }
+libretrans-default = { workspace = true }
+libretrans-alt-sherpa-qnn = { workspace = true, optional = true }
+libretrans-alt-hymt-llamacpp = { workspace = true, optional = true }
+libretrans-alt-litert-gemma = { workspace = true, optional = true }
+libretrans-alt-hibiki-s2s = { workspace = true, optional = true }
+libretrans-alt-sme2-executorch = { workspace = true, optional = true }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

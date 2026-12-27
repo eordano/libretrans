@@ -1,0 +1,4 @@
+module CLibreTrans {
+    header "libretrans_ios.h"
+    export *
+}

@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if [ -n "${ANDROID_HOME:-}" ]; then
+  export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+elif [ -n "${ANDROID_SDK_ROOT:-}" ]; then
+  export ANDROID_HOME="$ANDROID_SDK_ROOT"
+fi
+GRADLE_BIN="${LIBRETRANS_GRADLE_BIN:-$(command -v gradle 2>/dev/null || true)}"
+if [ -z "$GRADLE_BIN" ]; then
+  echo "libretrans gradlew: gradle not found on PATH (enter 'nix develop ./android' or set LIBRETRANS_GRADLE_BIN)" >&2
+  exit 1
+fi
+exec "$GRADLE_BIN" "$@"

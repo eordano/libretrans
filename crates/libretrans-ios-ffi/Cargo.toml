@@ -1,0 +1,13 @@
+[package]
+name = "libretrans-ios-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "libretrans_ios_ffi"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+libretrans-core = { workspace = true }

@@ -1,0 +1,9 @@
+[package]
+name = "libretrans-alt-litert-gemma"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+libretrans-core = { workspace = true }

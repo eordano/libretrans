@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">libretrans</string>
+    <string name="channel_interpreter_name">Live Interpreter</string>
+    <string name="channel_interpreter_desc">Active simultaneous speech translation and earbud audio routing</string>
+</resources>

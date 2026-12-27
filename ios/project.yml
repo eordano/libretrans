@@ -1,0 +1,107 @@
+name: LibreTrans
+options:
+  bundleIdPrefix: com.libretrans
+  deploymentTarget:
+    iOS: "17.0"
+  xcodeVersion: "16.0"
+  generateEmptyDirectories: false
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    ENABLE_USER_SCRIPT_SANDBOXING: "NO"
+    CLANG_ENABLE_MODULES: "YES"
+    SWIFT_STRICT_CONCURRENCY: minimal
+
+targets:
+  LibreTrans:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: LibreTrans
+        excludes:
+          - "**/.DS_Store"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.libretrans.ios
+        PRODUCT_NAME: LibreTrans
+        INFOPLIST_FILE: LibreTrans/Info.plist
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        DEVELOPMENT_ASSET_PATHS: ""
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SWIFT_INCLUDE_PATHS:
+          - "$(inherited)"
+          - "$(PROJECT_DIR)/../crates/libretrans-ios-ffi/include"
+        HEADER_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(PROJECT_DIR)/../crates/libretrans-ios-ffi/include"
+        LIBRARY_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(PROJECT_DIR)/build/rust-libs"
+          - "$(PROJECT_DIR)/../target/aarch64-apple-ios-sim/release"
+          - "$(PROJECT_DIR)/../target/x86_64-apple-ios/release"
+          - "$(PROJECT_DIR)/../target/aarch64-apple-ios/release"
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-llibretrans_ios_ffi"
+          - "-lc++"
+    dependencies:
+      - sdk: Accelerate.framework
+      - sdk: AVFoundation.framework
+      - sdk: CoreMotion.framework
+      - sdk: Speech.framework
+      - sdk: Translation.framework
+        weak: true
+
+  LibreTransTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: LibreTransTests
+    dependencies:
+      - target: LibreTrans
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.libretrans.ios.tests
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/LibreTrans.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/LibreTrans"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+        SWIFT_INCLUDE_PATHS:
+          - "$(inherited)"
+          - "$(PROJECT_DIR)/../crates/libretrans-ios-ffi/include"
+        HEADER_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(PROJECT_DIR)/../crates/libretrans-ios-ffi/include"
+
+  LibreTransUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: LibreTransUITests
+    dependencies:
+      - target: LibreTrans
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.libretrans.ios.uitests
+        TEST_TARGET_NAME: LibreTrans
+
+schemes:
+  LibreTrans:
+    build:
+      targets:
+        LibreTrans: all
+        LibreTransTests: [test]
+        LibreTransUITests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      gatherCoverageData: false
+      targets:
+        - name: LibreTransTests
+        - name: LibreTransUITests
