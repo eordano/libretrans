@@ -54,14 +54,10 @@ class SherpaZipformerAsr(private val modelsDir: File) : AutoCloseable {
         resolvedCache.clear()
     }
 
-    private fun resolveDir(lang: String): File? {
-        val candidates = when (lang) {
-            "fr" -> listOf("zipformer-fr", "sherpa-onnx-streaming-zipformer-fr-2023-04-14")
-            "en" -> listOf("zipformer-en", "sherpa-onnx-streaming-zipformer-en-2023-06-26")
-            else -> listOf("zipformer-$lang")
-        }
-        return candidates.map { File(modelsDir, it) }.firstOrNull { it.isDirectory }
-    }
+    private fun resolveDir(lang: String): File? =
+        ModelRequirementsResolver.zipformerCandidateDirs(lang)
+            .map { File(modelsDir, it) }
+            .firstOrNull { it.isDirectory }
 
     private fun findFile(dir: File, prefix: String, suffix: String): File? {
         val files = dir.listFiles() ?: return null
@@ -81,6 +77,34 @@ class SherpaZipformerAsr(private val modelsDir: File) : AutoCloseable {
     }
 
     fun isAvailable(lang: String): Boolean = resolveFiles(lang) != null
+
+    fun isLoaded(lang: String): Boolean = recognizers.containsKey(lang)
+
+    fun warmUp(lang: String, numThreads: Int = 3) {
+        val targetThreads = numThreads.coerceIn(1, 3)
+        val files = resolveFiles(lang) ?: return
+        val wl = rwLock.writeLock()
+        wl.lock()
+        try {
+            val existing = recognizers[lang]
+            if (existing == null || existing.threads != targetThreads) {
+                if (existing != null) {
+                    runCatching { existing.rec.release() }
+                    recognizers.remove(lang)
+                    synchronized(lruOrder) { lruOrder.remove(lang) }
+                }
+                while (recognizers.size >= MAX_CACHED_LANGS) {
+                    val victim = synchronized(lruOrder) { lruOrder.removeFirstOrNull() } ?: break
+                    recognizers.remove(victim)?.let { runCatching { it.rec.release() } }
+                }
+                recognizers[lang] = CachedRecognizer(createRecognizer(files, targetThreads), targetThreads)
+            }
+            touchLru(lang)
+        } catch (_: Throwable) {
+        } finally {
+            wl.unlock()
+        }
+    }
 
     private fun touchLru(lang: String) {
         synchronized(lruOrder) {
@@ -220,6 +244,8 @@ class SherpaParakeetTdtAsr(private val modelsDir: File) : AutoCloseable {
 
     fun isAvailable(): Boolean = resolveFiles() != null
 
+    fun isLoaded(): Boolean = recognizer != null
+
     private fun ensureLoadedLocked(numThreads: Int): OfflineRecognizer? {
         recognizer?.let { return it }
         val files = resolveFiles() ?: return null
@@ -342,6 +368,11 @@ class SherpaCohereTranscribeAsr(private val modelsDir: File) : AutoCloseable {
     }
 
     fun isAvailable(): Boolean = resolveFiles() != null
+
+    fun isLoaded(lang: String): Boolean {
+        val cleanLang = if (lang == "auto" || lang.isBlank()) "en" else lang
+        return recognizer != null && loadedLang == cleanLang
+    }
 
     private fun ensureLoadedLocked(lang: String, numThreads: Int): OfflineRecognizer? {
         val cleanLang = if (lang == "auto" || lang.isBlank()) "en" else lang
@@ -537,6 +568,8 @@ class ExecuTorchMarianMt(private val modelsDir: File) : AutoCloseable {
     }
 
     fun isAvailable(src: String, tgt: String): Boolean = resolvePair(src, tgt) != null
+
+    fun isLoaded(src: String, tgt: String): Boolean = bundles.containsKey("${src}_${tgt}")
 
     private fun touchLru(key: String) {
         synchronized(lruOrder) {
@@ -987,22 +1020,10 @@ class SherpaPiperTts(private val modelsDir: File) : AutoCloseable {
         resolvedCache.clear()
     }
 
-    private fun resolveDir(lang: String, voiceSlot: Int = 0): File? {
-        val candidates = when {
-            lang == "en" && voiceSlot % 2 == 1 -> listOf(
-                "piper-en-male",
-                "vits-piper-en_US-ryan-medium",
-                "piper-en",
-                "vits-piper-en_US-amy-medium",
-            )
-            lang == "en" -> listOf("piper-en", "vits-piper-en_US-amy-medium")
-            lang == "de" -> listOf("piper-de", "vits-piper-de_DE-thorsten-medium")
-            lang == "es" -> listOf("piper-es", "vits-piper-es_ES-davefx-medium")
-            lang == "fr" -> listOf("piper-fr", "vits-piper-fr_FR-siwis-medium")
-            else -> listOf("piper-$lang")
-        }
-        return candidates.map { File(modelsDir, it) }.firstOrNull { it.isDirectory }
-    }
+    private fun resolveDir(lang: String, voiceSlot: Int = 0): File? =
+        ModelRequirementsResolver.piperCandidateDirs(lang, voiceSlot)
+            .map { File(modelsDir, it) }
+            .firstOrNull { it.isDirectory }
 
     private fun resolveVoice(lang: String, voiceSlot: Int): ResolvedVoice? {
         val cacheKey = "${lang}_${voiceSlot % 2}"
@@ -1018,6 +1039,8 @@ class SherpaPiperTts(private val modelsDir: File) : AutoCloseable {
     }
 
     fun isAvailable(lang: String): Boolean = resolveVoice(lang, 0) != null
+
+    fun isLoaded(lang: String): Boolean = resolveVoice(lang, 0)?.let { engines.containsKey(it.key) } == true
 
     private fun touchLru(key: String) {
         synchronized(lruOrder) {
@@ -1252,6 +1275,8 @@ class SherpaSpeakerEmbedding(
 
     fun isAvailable(): Boolean = resolveRedimnetFile() != null || resolveModelFile() != null
 
+    fun isLoaded(): Boolean = redimnetLoggedLoaded || extractor != null
+
     fun warmUp() {
         val redim = resolveRedimnetFile()
         if (redim != null && LibreTransNative.isLoaded()) {
@@ -1377,6 +1402,7 @@ data class DiarizedTurnSlice(
     val localSpeaker: Int,
     val pcm16k: FloatArray,
     val corePcm16k: FloatArray = pcm16k,
+    val overlapRatio: Float = 0f,
 )
 
 data class LocalDiarizationResult(
@@ -1463,6 +1489,8 @@ class SherpaLocalDiarizer(private val modelsDir: File) : AutoCloseable {
 
     fun isAvailable(): Boolean =
         isSortformerAvailable() || (resolveSegmentationModel() != null && resolveEmbeddingModel() != null)
+
+    fun isLoaded(): Boolean = warmedUp || diarizer != null
 
     private fun ensureLoadedLocked(): OfflineSpeakerDiarization? {
         diarizer?.let { return it }
@@ -1651,6 +1679,7 @@ class SherpaLocalDiarizer(private val modelsDir: File) : AutoCloseable {
             pcm16k: FloatArray,
             minSliceSamples: Int = 3_200,
             padSamples: Int = 800,
+            guardCollarSamples: Int = 0,
         ): List<DiarizedTurnSlice> {
             if (rawSegments.isEmpty()) return emptyList()
             val sorted = rawSegments
@@ -1680,27 +1709,79 @@ class SherpaLocalDiarizer(private val modelsDir: File) : AutoCloseable {
             }
             merged.sortWith(compareBy<Triple<Int, Int, Int>> { it.first }.thenBy { it.second })
 
+            val collar = guardCollarSamples.coerceAtLeast(0)
             return merged.mapIndexedNotNull { idx, (s, e, spk) ->
-                if (e - s < minSliceSamples) return@mapIndexedNotNull null
+                val sliceLen = e - s
+                if (sliceLen < minSliceSamples) return@mapIndexedNotNull null
                 val lo = (s - padSamples).coerceAtLeast(0)
                 val hi = (e + padSamples).coerceAtMost(pcm16k.size)
-                var coreLo = s
-                var coreHi = e
+                var cleanSpans = listOf(s to e)
                 for (j in merged.indices) {
                     if (j == idx) continue
-                    val (os, oe, ospk) = merged[j]
+                    val (osRaw, oeRaw, ospk) = merged[j]
                     if (ospk == spk) continue
-                    if (os <= coreLo && oe > coreLo && oe < coreHi) coreLo = oe
-                    if (oe >= coreHi && os < coreHi && os > coreLo) coreHi = os
+                    val os = (osRaw - collar).coerceAtLeast(0)
+                    val oe = (oeRaw + collar).coerceAtMost(pcm16k.size)
+                    if (oe <= s || os >= e) continue
+                    val nextSpans = ArrayList<Pair<Int, Int>>(cleanSpans.size + 1)
+                    for ((a, b) in cleanSpans) {
+                        if (oe <= a || os >= b) {
+                            nextSpans.add(a to b)
+                        } else {
+                            if (os > a) nextSpans.add(a to os)
+                            if (oe < b) nextSpans.add(oe to b)
+                        }
+                    }
+                    cleanSpans = nextSpans
+                    if (cleanSpans.isEmpty()) break
                 }
-                val useCore = coreHi - coreLo >= 3_200
-                val coreSlice = if (useCore) pcm16k.copyOfRange(coreLo, coreHi) else pcm16k.copyOfRange(s, e)
+                val rawCleanSamples = cleanSpans.sumOf { (a, b) -> (b - a).coerceAtLeast(0) }
+                val overlapRatio = (1f - (rawCleanSamples.toFloat() / sliceLen.toFloat())).coerceIn(0f, 1f)
+                val usableSpans = cleanSpans.filter { (a, b) -> (b - a) >= 4_000 }
+                val coreSlice = when {
+                    usableSpans.isEmpty() -> {
+                        val longest = cleanSpans.maxByOrNull { (a, b) -> b - a }
+                        if (longest != null && (longest.second - longest.first) >= 3_200) {
+                            pcm16k.copyOfRange(longest.first, longest.second)
+                        } else {
+                            FloatArray(0)
+                        }
+                    }
+                    usableSpans.size == 1 -> {
+                        val (a, b) = usableSpans[0]
+                        pcm16k.copyOfRange(a, b)
+                    }
+                    else -> {
+                        val longest = usableSpans.maxByOrNull { (a, b) -> b - a }
+                        if (longest != null && (longest.second - longest.first) >= 48_000) {
+                            pcm16k.copyOfRange(longest.first, longest.second)
+                        } else {
+                            val totalClean = usableSpans.sumOf { (a, b) -> b - a }.coerceAtMost(96_000)
+                            val buf = FloatArray(totalClean)
+                            var pos = 0
+                            for ((a, b) in usableSpans) {
+                                val take = (b - a).coerceAtMost(totalClean - pos)
+                                if (take <= 0) break
+                                System.arraycopy(pcm16k, a, buf, pos, take)
+                                val fade = minOf(160, take / 4)
+                                for (k in 0 until fade) {
+                                    val w = k.toFloat() / fade.toFloat()
+                                    buf[pos + k] *= w
+                                    buf[pos + take - 1 - k] *= w
+                                }
+                                pos += take
+                            }
+                            if (pos == totalClean) buf else buf.copyOf(pos)
+                        }
+                    }
+                }
                 DiarizedTurnSlice(
                     startSample = s,
                     endSample = e,
                     localSpeaker = spk,
                     pcm16k = pcm16k.copyOfRange(lo, hi),
                     corePcm16k = coreSlice,
+                    overlapRatio = overlapRatio,
                 )
             }
         }

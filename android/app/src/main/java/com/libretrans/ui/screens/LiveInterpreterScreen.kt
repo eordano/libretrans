@@ -130,14 +130,21 @@ import com.libretrans.domain.ConversationTurn
 import com.libretrans.domain.InterpreterSettings
 import com.libretrans.domain.JabraHeadsetStatus
 import com.libretrans.domain.LanguageOption
+import com.libretrans.domain.ModelDownloadPlan
+import com.libretrans.domain.ModelDownloadQueueState
+import com.libretrans.domain.ModelWarmupState
 import com.libretrans.domain.PipelineTelemetry
 import com.libretrans.domain.RuntimeMode
+import com.libretrans.domain.SessionReplayProgress
 import com.libretrans.domain.SpeakerMergePrompt
 import com.libretrans.domain.SpeakerProfile
+import com.libretrans.domain.StorageStatus
 import com.libretrans.domain.TurnStage
 import com.libretrans.domain.VoiceComparePreviewState
 import com.libretrans.ui.components.AudioLockedTranslationText
 import com.libretrans.ui.components.BigClockRadar
+import com.libretrans.ui.components.LiveOfflineModelsBanner
+import com.libretrans.ui.components.ModelWarmupStrip
 import com.libretrans.ui.components.UnstableSourceText
 import com.libretrans.ui.theme.LocalAcousticPalette
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -251,6 +258,9 @@ fun LiveInterpreterScreen(
     onResolveMergePrompt: (Int, Int, Boolean) -> Unit,
     onSkipMergePrompt: (Int, Int) -> Unit = { _, _ -> },
     onClearAllMergePrompts: () -> Unit = {},
+    onDismissMergePromptsForSession: () -> Unit = {},
+    sessionReplayProgress: SessionReplayProgress = SessionReplayProgress(),
+    onCancelSessionReplay: () -> Unit = {},
     onToggleFocusSpeaker: (Int) -> Unit,
     onSetTwelveOClock: () -> Unit,
     onSubmitFeedback: (FeedbackCategory, String, String?) -> Unit = { _, _, _ -> },
@@ -261,6 +271,14 @@ fun LiveInterpreterScreen(
     telemetry: PipelineTelemetry = PipelineTelemetry(),
     jabraStatus: JabraHeadsetStatus = JabraHeadsetStatus(),
     rmsLevelFlow: StateFlow<Float> = ZERO_LIVE_FLOAT_FLOW,
+    offlineSwitchPromptPlan: ModelDownloadPlan? = null,
+    modelDownloadQueue: ModelDownloadQueueState = ModelDownloadQueueState(),
+    modelWarmupState: ModelWarmupState = ModelWarmupState(),
+    storageStatus: StorageStatus = StorageStatus(),
+    onDownloadMissingModels: (Boolean) -> Unit = {},
+    onCancelModelDownloads: () -> Unit = {},
+    onRetryFailedModelDownloads: () -> Unit = {},
+    onDismissOfflineSwitchPrompt: () -> Unit = {},
 ) {
     val spotlightTurn = remember(turns, speakers) {
         turns.lastOrNull { !it.isPasserBy && it.speakerId in speakers && it.translatedText.isNotBlank() && it.stage == TurnStage.PLAYING }
@@ -404,6 +422,72 @@ fun LiveInterpreterScreen(
             )
         }
 
+        AnimatedVisibility(visible = sessionReplayProgress.active) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 6.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(palette.radarCard)
+                    .border(1.dp, palette.listening.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                    .testTag("session_replay_banner"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.PlayArrow,
+                    contentDescription = null,
+                    tint = palette.listening,
+                    modifier = Modifier.size(16.dp),
+                )
+                Text(
+                    text = sessionReplayProgress.statusLabel.ifBlank {
+                        "Replaying session (${sessionReplayProgress.currentTurn}/${sessionReplayProgress.totalTurns})…"
+                    },
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = "Stop",
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = palette.bargeIn,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(onClick = onCancelSessionReplay)
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                        .testTag("stop_session_replay_btn"),
+                )
+            }
+        }
+
+        AnimatedVisibility(visible = modelWarmupState.visible && modelWarmupState.stages.isNotEmpty()) {
+            ModelWarmupStrip(
+                state = modelWarmupState,
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+            )
+        }
+
+        AnimatedVisibility(visible = offlineSwitchPromptPlan != null) {
+            offlineSwitchPromptPlan?.let { missingPlan ->
+                LiveOfflineModelsBanner(
+                    plan = missingPlan,
+                    queue = modelDownloadQueue,
+                    storageStatus = storageStatus,
+                    onDownloadAll = { onDownloadMissingModels(false) },
+                    onCancelDownloads = onCancelModelDownloads,
+                    onRetryFailed = onRetryFailedModelDownloads,
+                    onSwitchToServer = { onSwitchMode(RuntimeMode.ONLINE_SPEACHES) },
+                    onOpenSettings = onOpenSettings,
+                    onDismiss = onDismissOfflineSwitchPrompt,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                )
+            }
+        }
+
         BoxWithConstraints(
             modifier = Modifier
                 .weight(1f)
@@ -501,6 +585,7 @@ fun LiveInterpreterScreen(
                                             onSkipMergePrompt(activePrompt.candidateSpeakerId, activePrompt.existingSpeakerId)
                                         },
                                         onClearAll = onClearAllMergePrompts,
+                                        onMuteForSession = onDismissMergePromptsForSession,
                                         modifier = Modifier.animateItem(
                                             fadeInSpec = tween(160),
                                             placementSpec = spring(stiffness = Spring.StiffnessMediumLow),
@@ -1408,6 +1493,7 @@ private fun SpeakerMatchCard(
     onDifferent: () -> Unit,
     onSkip: () -> Unit,
     onClearAll: () -> Unit,
+    onMuteForSession: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalAcousticPalette.current
@@ -1650,6 +1736,22 @@ private fun SpeakerMatchCard(
             ) {
                 Text(
                     text = "Later",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = palette.dimInk,
+                    maxLines = 1,
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .heightIn(min = 44.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .clickable(onClick = onMuteForSession)
+                    .padding(horizontal = 10.dp, vertical = 10.dp)
+                    .testTag("merge_mute_session_btn"),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = "Hide for session",
                     style = MaterialTheme.typography.labelMedium,
                     color = palette.dimInk,
                     maxLines = 1,

@@ -21,33 +21,51 @@ enum class SpeedQualityPreset(
     ULTRA_FAST(
         id = "ultra_fast",
         label = "Ultra-Fast",
-        targetTtfaLabel = "450–650 ms",
-        summary = "High EOU · Parakeet TDT v3 · Beam 1 · 5-word clause · 1.1×",
+        targetTtfaLabel = "0.5–0.9 s",
+        summary = "Fast EOU (160/420 ms) · Parakeet TDT v3 · Beam 1 · 5-word clause · 1.1×",
     ),
     BALANCED(
         id = "balanced",
         label = "Balanced",
-        targetTtfaLabel = "500–800 ms",
-        summary = "Gated EOU · Parakeet TDT v3 · Beam 1 · 6-word clause · 1.0×",
+        targetTtfaLabel = "0.7–1.2 s",
+        summary = "Gated EOU (192/650 ms) · Parakeet TDT v3 · Beam 1 · 6-word clause · 1.0×",
     ),
     MAX_ACCURACY(
         id = "max_accuracy",
         label = "Max Accuracy",
-        targetTtfaLabel = "1.0–1.5 s",
-        summary = "Patient EOU · Cohere 2.0 Nano · Beam 2 · Full sentence · 1.0×",
+        targetTtfaLabel = "1.2–2.2 s",
+        summary = "Patient EOU (288/980 ms) · Beam 2 · Full sentence · Cohere 2.0 (pinned lang)",
     ),
 }
 
-enum class EouEagerness(val wireValue: String, val label: String) {
-    LOW("low", "Low"),
-    MEDIUM("medium", "Medium"),
-    HIGH("high", "High"),
+enum class EouEagerness(
+    val wireValue: String,
+    val label: String,
+    val smartTurnCheckFrame: Int,
+    val smartTurnThreshold: Float,
+) {
+    LOW("low", "Low", 9, 0.88f),
+    MEDIUM("medium", "Medium", 6, 0.78f),
+    HIGH("high", "High", 5, 0.68f),
 }
 
 enum class OfflineAsrModel(val id: String, val label: String, val ramMb: Int) {
     PARAKEET_TDT_V3("parakeet_tdt_v3", "Parakeet TDT v3 (Auto-Lang)", 520),
     COHERE_TRANSCRIBE_NANO("cohere_nano", "Cohere Transcribe 2.0 Nano", 560),
     ZIPFORMER_STREAMING("zipformer", "Zipformer Streaming", 220),
+}
+
+enum class OfflineTranslationMode(val id: String, val label: String, val summary: String) {
+    FAST_PER_PAIR(
+        id = "fast_per_pair",
+        label = "Fast Per-Pair (Auto Pivot)",
+        summary = "13 language pairs + auto pivot · ~60–160 ms · falls back to Universal",
+    ),
+    UNIVERSAL_MULTILINGUAL(
+        id = "universal",
+        label = "One Universal Multilingual",
+        summary = "HY-MT2 (~0.7 s, 33+ langs) or TranslateGemma (~2 s, 55+ langs)",
+    ),
 }
 
 enum class BargeInSensitivity(val id: String, val label: String, val vadThreshold: Float) {
@@ -123,6 +141,8 @@ data class LanguageOption(
             LanguageOption("en", "English", "English", "EN"),
             LanguageOption("es", "Spanish", "Español", "ES"),
             LanguageOption("de", "German", "Deutsch", "DE"),
+            LanguageOption("lt", "Lithuanian", "Lietuvių", "LT"),
+            LanguageOption("ru", "Russian", "Русский", "RU"),
             LanguageOption("it", "Italian", "Italiano", "IT"),
             LanguageOption("pt", "Portuguese", "Português", "PT"),
             LanguageOption("ja", "Japanese", "日本語", "JA"),
@@ -136,6 +156,14 @@ data class LanguageOption(
 
         fun byCode(code: String): LanguageOption =
             if (code == "auto") AUTO else SUPPORTED.firstOrNull { it.code == code } ?: SUPPORTED[1]
+
+        fun nameForCode(code: String): String {
+            val clean = code.lowercase().substringBefore('-').substringBefore('_').trim()
+            if (clean.isEmpty() || clean == "auto") return "source language"
+            SUPPORTED.firstOrNull { it.code == clean }?.let { return it.displayName }
+            val display = java.util.Locale.forLanguageTag(clean).getDisplayLanguage(java.util.Locale.ENGLISH)
+            return if (display.isNotBlank() && !display.equals(clean, ignoreCase = true)) display else clean.uppercase()
+        }
     }
 }
 
@@ -290,12 +318,31 @@ data class ConnectionHealth(
     val error: String? = null,
 )
 
+enum class ModelPackCategory(val label: String) {
+    BUILT_IN("Built-in"),
+    ASR("Speech Recognition"),
+    TRANSLATION("Translation"),
+    TTS("Voice & Speech"),
+    DIARIZATION_SEPARATION("Multi-Speaker"),
+    OPTIONAL("Optional"),
+}
+
+data class ModelPackFile(
+    val localRelativePath: String,
+    val downloadRelativePath: String,
+    val expectedSha256Prefix: String = "",
+    val sizeBytesEstimate: Long = 0L,
+)
+
 enum class ModelPackState {
     NOT_INSTALLED,
+    QUEUED,
     DOWNLOADING,
     VERIFYING,
+    EXTRACTING,
     INSTALLED,
     CHECKSUM_MISMATCH,
+    FAILED,
 }
 
 data class ModelPackDescriptor(
@@ -310,6 +357,162 @@ data class ModelPackDescriptor(
     val state: ModelPackState = ModelPackState.NOT_INSTALLED,
     val progress: Float = 0f,
     val localPath: String? = null,
+    val category: ModelPackCategory = ModelPackCategory.OPTIONAL,
+    val isBuiltIn: Boolean = false,
+    val files: List<ModelPackFile> = emptyList(),
+    val downloadedBytes: Long = 0L,
+    val totalBytes: Long = 0L,
+    val errorMessage: String? = null,
+) {
+    val fileCount: Int
+        get() = if (files.isNotEmpty()) files.size else 1
+}
+
+data class BuiltInModelDescriptor(
+    val id: String,
+    val title: String,
+    val subtitle: String,
+    val sizeMb: Int,
+)
+
+data class StorageStatus(
+    val availableMb: Int = 0,
+    val totalMb: Int = 0,
+    val modelsUsedMb: Int = 0,
+)
+
+data class ModelDownloadQueueState(
+    val active: Boolean = false,
+    val activePackId: String? = null,
+    val activePackTitle: String = "",
+    val activePackProgress: Float = 0f,
+    val completedCount: Int = 0,
+    val totalCount: Int = 0,
+    val queuedPackIds: List<String> = emptyList(),
+    val downloadedBytes: Long = 0L,
+    val totalBytesEstimate: Long = 0L,
+    val failedPackErrors: Map<String, String> = emptyMap(),
+    val lastError: String? = null,
+    val insufficientStorageRequiredMb: Int? = null,
+    val insufficientStorageAvailableMb: Int? = null,
+) {
+    val overallProgress: Float
+        get() = when {
+            !active || totalCount <= 0 -> 0f
+            totalBytesEstimate > 0L -> (downloadedBytes.toFloat() / totalBytesEstimate.toFloat()).coerceIn(0f, 1f)
+            else -> ((completedCount.toFloat() + activePackProgress.coerceIn(0f, 1f)) / totalCount.toFloat()).coerceIn(0f, 1f)
+        }
+}
+
+data class ModelDownloadPlan(
+    val requiredMissing: List<ModelPackDescriptor> = emptyList(),
+    val recommendedMissing: List<ModelPackDescriptor> = emptyList(),
+    val installedForSettings: List<ModelPackDescriptor> = emptyList(),
+    val builtInModels: List<BuiltInModelDescriptor> = emptyList(),
+    val totalRequiredMb: Int = 0,
+    val totalRecommendedMb: Int = 0,
+    val unsupportedPairs: List<String> = emptyList(),
+    val unsupportedTtsLang: String? = null,
+    val installedPairCount: Int = 0,
+    val triggerReason: String = "",
+) {
+    val isOfflineReady: Boolean
+        get() = requiredMissing.isEmpty() && unsupportedPairs.isEmpty()
+
+    val hasAnyMissing: Boolean
+        get() = requiredMissing.isNotEmpty() || recommendedMissing.isNotEmpty()
+
+    val requiredMissingIds: List<String>
+        get() = requiredMissing.map { it.id }.distinct()
+
+    val allMissingIds: List<String>
+        get() = (requiredMissing + recommendedMissing).map { it.id }.distinct()
+}
+
+enum class ModelWarmupStageStatus {
+    PENDING,
+    LOADING,
+    READY,
+    SKIPPED,
+    FAILED,
+}
+
+data class ModelWarmupStage(
+    val id: String,
+    val label: String,
+    val status: ModelWarmupStageStatus = ModelWarmupStageStatus.PENDING,
+    val elapsedMs: Long = 0L,
+    val modelDetail: String = "",
+)
+
+data class ModelWarmupState(
+    val active: Boolean = false,
+    val finishedRecently: Boolean = false,
+    val mode: RuntimeMode = RuntimeMode.ONLINE_SPEACHES,
+    val stages: List<ModelWarmupStage> = emptyList(),
+    val totalElapsedMs: Long = 0L,
+) {
+    val visible: Boolean
+        get() = active || finishedRecently
+
+    val completedCount: Int
+        get() = stages.count {
+            it.status == ModelWarmupStageStatus.READY ||
+                it.status == ModelWarmupStageStatus.SKIPPED ||
+                it.status == ModelWarmupStageStatus.FAILED
+        }
+
+    val totalCount: Int
+        get() = stages.size
+
+    val activeStage: ModelWarmupStage?
+        get() = stages.firstOrNull { it.status == ModelWarmupStageStatus.LOADING }
+
+    val progress: Float
+        get() = if (stages.isEmpty()) {
+            if (active) 0f else 1f
+        } else {
+            (completedCount.toFloat() / stages.size.toFloat()).coerceIn(0f, 1f)
+        }
+}
+
+data class RecordedTurnMetadata(
+    val index: Int,
+    val turnId: String,
+    val timestampMs: Long,
+    val offsetMs: Long,
+    val durationMs: Long,
+    val wavFileName: String,
+    val speakerId: Int,
+    val speakerLabel: String,
+    val sourceLang: String,
+    val targetLang: String,
+    val sourceTranscript: String,
+    val translatedText: String,
+    val engineMode: String,
+    val isReplyAloud: Boolean = false,
+)
+
+data class RecordedSessionSummary(
+    val sessionId: String,
+    val startedAtMs: Long,
+    val updatedAtMs: Long,
+    val turnCount: Int,
+    val totalAudioMs: Long,
+    val sizeBytes: Long,
+    val sourceLang: String,
+    val targetLang: String,
+    val runtimeMode: String,
+    val previewText: String = "",
+    val directoryPath: String = "",
+)
+
+data class SessionReplayProgress(
+    val active: Boolean = false,
+    val sessionId: String? = null,
+    val currentTurn: Int = 0,
+    val totalTurns: Int = 0,
+    val statusLabel: String = "",
 )
 
 data class InterpreterSettings(
@@ -325,6 +528,7 @@ data class InterpreterSettings(
     val hardCapTimeoutMs: Int = 1500,
     val asrChunkWindowMs: Int = 900,
     val offlineAsrModel: OfflineAsrModel = OfflineAsrModel.PARAKEET_TDT_V3,
+    val offlineTranslationMode: OfflineTranslationMode = OfflineTranslationMode.FAST_PER_PAIR,
     val postVadAgcEnabled: Boolean = true,
     val mtBeamWidth: Int = 1,
     val prefixStabilityK: Int = 2,
@@ -343,6 +547,7 @@ data class InterpreterSettings(
     val targetLang: String = "en",
     val heardLanguages: List<String> = emptyList(),
     val readAloud: Boolean = true,
+    val skipSameLanguageSpeech: Boolean = true,
     val showOriginalWords: Boolean = true,
     val largeText: Boolean = false,
     val hasCompletedSetup: Boolean = true,
@@ -355,6 +560,8 @@ data class InterpreterSettings(
     val tableStereoAssistEnabled: Boolean = false,
     val autoManageJabraSpatial: Boolean = true,
     val overlapSeparationEnabled: Boolean = true,
+    val speakerMergePromptsEnabled: Boolean = true,
+    val recordSessionsForReplay: Boolean = false,
 ) {
     fun withPreset(newPreset: SpeedQualityPreset): InterpreterSettings = when (newPreset) {
         SpeedQualityPreset.ULTRA_FAST -> copy(

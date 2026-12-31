@@ -16,6 +16,7 @@ import com.libretrans.audio.VoiceWordSnippet
 import com.libretrans.audio.WavCodec
 import com.libretrans.data.FeedbackCategory
 import com.libretrans.data.FeedbackRepository
+import com.libretrans.data.SessionRecorderRepository
 import com.libretrans.data.SettingsRepository
 import com.libretrans.domain.AcousticState
 import com.libretrans.domain.BluetoothPolicyOption
@@ -26,13 +27,21 @@ import com.libretrans.domain.InterpreterSettings
 import com.libretrans.domain.JabraHeadsetStatus
 import com.libretrans.domain.JabraSpatialMode
 import com.libretrans.domain.LanguageOption
+import com.libretrans.domain.ModelDownloadPlan
+import com.libretrans.domain.ModelDownloadQueueState
 import com.libretrans.domain.ModelPackDescriptor
+import com.libretrans.domain.ModelWarmupStage
+import com.libretrans.domain.ModelWarmupStageStatus
+import com.libretrans.domain.ModelWarmupState
 import com.libretrans.domain.PipelineTelemetry
+import com.libretrans.domain.RecordedSessionSummary
 import com.libretrans.domain.RuntimeMode
+import com.libretrans.domain.SessionReplayProgress
 import com.libretrans.domain.SnackbarNotice
 import com.libretrans.domain.SpeakerMergePrompt
 import com.libretrans.domain.SpeakerProfile
 import com.libretrans.domain.SpeedQualityPreset
+import com.libretrans.domain.StorageStatus
 import com.libretrans.domain.ThermalLevel
 import com.libretrans.domain.TurnStage
 import com.libretrans.domain.VoiceComparePreviewState
@@ -148,6 +157,7 @@ class InterpreterCoordinator(
     val hostCapabilities: HostCapabilities = nativeSession.detectHostCapabilities()
     val settingsRepo = SettingsRepository(context)
     val feedbackRepo = FeedbackRepository(context)
+    val sessionRecorder = SessionRecorderRepository(File(context.filesDir, "recorded_sessions"))
     val audioRouter = AudioRouter(context, nativeSession)
     val headingTracker = HeadingTracker(context)
     val jabraController = JabraGnpController(context)
@@ -228,6 +238,36 @@ class InterpreterCoordinator(
     val micSilenced: StateFlow<Boolean> = audioRouter.micSilenced
     val feedbackCount: StateFlow<Int> = feedbackRepo.openCount
     val modelPacks: StateFlow<List<ModelPackDescriptor>> = packManager.packs
+    val modelDownloadQueue: StateFlow<ModelDownloadQueueState> = packManager.queueState
+
+    private val _modelDownloadPlan = MutableStateFlow(
+        ModelRequirementsResolver.resolve(_settings.value, packManager.packs.value)
+    )
+    val modelDownloadPlan: StateFlow<ModelDownloadPlan> = _modelDownloadPlan.asStateFlow()
+
+    private val _storageStatus = MutableStateFlow(StorageStatus())
+    val storageStatus: StateFlow<StorageStatus> = _storageStatus.asStateFlow()
+
+    private val _offlineSwitchPromptPlan = MutableStateFlow<ModelDownloadPlan?>(null)
+    val offlineSwitchPromptPlan: StateFlow<ModelDownloadPlan?> = _offlineSwitchPromptPlan.asStateFlow()
+
+    private val _modelWarmupState = MutableStateFlow(ModelWarmupState())
+    val modelWarmupState: StateFlow<ModelWarmupState> = _modelWarmupState.asStateFlow()
+
+    private val _recordedSessions = MutableStateFlow<List<RecordedSessionSummary>>(emptyList())
+    val recordedSessions: StateFlow<List<RecordedSessionSummary>> = _recordedSessions.asStateFlow()
+
+    private val _sessionReplayProgress = MutableStateFlow(SessionReplayProgress())
+    val sessionReplayProgress: StateFlow<SessionReplayProgress> = _sessionReplayProgress.asStateFlow()
+
+    @Volatile
+    private var mergePromptsMutedForSession: Boolean = false
+    @Volatile
+    private var lastPlanTriggerReason: String = ""
+    private var batchDownloadJob: Job? = null
+    private var warmupJob: Job? = null
+    private var sessionReplayJob: Job? = null
+    private val warmupGeneration = AtomicLong(0L)
 
     private val activeEpoch = AtomicLong(0L)
     private val bargeInEpoch = AtomicLong(0L)
@@ -250,6 +290,8 @@ class InterpreterCoordinator(
     private val replayTrackEpoch = AtomicLong(0L)
     private val replayJobRef = AtomicReference<Job?>(null)
     private val speakerVoiceProfiles = ConcurrentHashMap<Int, String>()
+    private val speakerVoiceQuality = ConcurrentHashMap<Int, Float>()
+    private val speakerOfflineVoiceQuality = ConcurrentHashMap<Int, Float>()
     private val enrollingSpeakers = ConcurrentHashMap.newKeySet<Int>()
     private val speakerReferenceClips = ConcurrentHashMap<Int, FloatArray>()
     private val speakerPreviewClips = ConcurrentHashMap<Int, FloatArray>()
@@ -295,6 +337,7 @@ class InterpreterCoordinator(
         val capturedBargeInEpoch: Long,
         val skipRedundantDiarization: Boolean,
         val captureGen: Long = 0L,
+        val inflightMidDiarizeTask: MidDiarizeTask? = null,
     )
     private val turnDispatchChannel = Channel<PendingCapture>(Channel.UNLIMITED)
 
@@ -483,6 +526,32 @@ class InterpreterCoordinator(
             importStagedExternalModels()
             refreshAvailableOfflinePairs()
             packManager.refreshInstalledStates()
+            refreshModelPlanAndStorage()
+            _recordedSessions.value = sessionRecorder.listSessions()
+        }
+        scope.launch {
+            packManager.packs.collect { currentPacks ->
+                val plan = ModelRequirementsResolver.resolve(
+                    settings = _settings.value,
+                    packs = currentPacks,
+                    triggerReason = lastPlanTriggerReason,
+                )
+                _modelDownloadPlan.value = plan
+                val prompt = _offlineSwitchPromptPlan.value
+                if (prompt != null) {
+                    if (plan.isOfflineReady) {
+                        _offlineSwitchPromptPlan.value = null
+                        if (_settings.value.runtimeMode == RuntimeMode.OFFLINE_SME2) {
+                            val s = _settings.value
+                            scope.launch(Dispatchers.Default) {
+                                offlineEngine.warmUp(s.sourceLang, s.targetLang, s)
+                            }
+                        }
+                    } else {
+                        _offlineSwitchPromptPlan.value = plan
+                    }
+                }
+            }
         }
         scope.launch(Dispatchers.Default) {
             for (pending in turnDispatchChannel) {
@@ -495,6 +564,7 @@ class InterpreterCoordinator(
                         isReply = pending.isReply,
                         skipRedundantDiarization = pending.skipRedundantDiarization,
                         captureGen = pending.captureGen,
+                        inflightMidDiarizeTask = pending.inflightMidDiarizeTask,
                     )
                 } catch (e: CancellationException) {
                     throw e
@@ -508,6 +578,7 @@ class InterpreterCoordinator(
                 .getOrDefault(InterpreterSettings())
             _settings.value = loaded
             applySettingsToNativeAndAudio(loaded)
+            _modelDownloadPlan.value = ModelRequirementsResolver.resolve(loaded, packManager.packs.value)
             _settingsLoaded.value = true
         }
         scope.launch {
@@ -713,6 +784,8 @@ class InterpreterCoordinator(
                 clearTrackSegments(speakerId)
                 lastPlayedMsByTrack.remove(speakerId)
                 speakerVoiceProfiles.remove(speakerId)
+                speakerVoiceQuality.remove(speakerId)
+                speakerOfflineVoiceQuality.remove(speakerId)
                 enrollingSpeakers.remove(speakerId)
                 speakerReferenceClips.remove(speakerId)
                 speakerPreviewClips.remove(speakerId)
@@ -971,6 +1044,12 @@ class InterpreterCoordinator(
             dismissedMergePairs.add(pairKey)
         }
         _mergePrompts.value = emptyList()
+    }
+
+    fun dismissMergePromptsForSession() {
+        mergePromptsMutedForSession = true
+        clearAllMergePrompts()
+        emitNotice("Voice merge prompts hidden for this session")
     }
 
     fun mergeSpeakersManual(fromSpeakerId: Int, intoSpeakerId: Int) {
@@ -1280,9 +1359,61 @@ class InterpreterCoordinator(
             lastDetectedForeignLang = null
             offlineEngine.resetLanguageMemory()
         }
+        if (old != null && old.speakerMergePromptsEnabled && !next.speakerMergePromptsEnabled) {
+            _mergePrompts.value = emptyList()
+        }
+        if (old != null && old.recordSessionsForReplay && !next.recordSessionsForReplay) {
+            sessionRecorder.startNewSession()
+        }
         if (old != null && old.offlineAsrModel != next.offlineAsrModel) {
             scope.launch(Dispatchers.Default) {
                 offlineEngine.evictIdleModelsSafely(activeAsr = next.offlineAsrModel)
+            }
+        }
+        if (old != null && old.offlineTranslationMode != next.offlineTranslationMode) {
+            scope.launch(Dispatchers.Default) {
+                offlineEngine.evictUnusedMtSafely(next.offlineTranslationMode)
+            }
+        }
+        val triggerReason = ModelRequirementsResolver.describeTriggerReason(old, next)
+        if (triggerReason.isNotBlank()) {
+            lastPlanTriggerReason = triggerReason
+        }
+        val updatedPlan = ModelRequirementsResolver.resolve(
+            settings = next,
+            packs = packManager.packs.value,
+            triggerReason = lastPlanTriggerReason,
+        )
+        _modelDownloadPlan.value = updatedPlan
+        if (next.runtimeMode == RuntimeMode.OFFLINE_SME2 && !updatedPlan.isOfflineReady) {
+            _offlineSwitchPromptPlan.value = updatedPlan
+        } else if (next.runtimeMode == RuntimeMode.ONLINE_SPEACHES || updatedPlan.isOfflineReady) {
+            _offlineSwitchPromptPlan.value = null
+        }
+        if (old != null && triggerReason.isNotBlank()) {
+            val checkOffline = next.runtimeMode == RuntimeMode.OFFLINE_SME2 || next.autoOfflineFallback
+            if (checkOffline) {
+                when {
+                    updatedPlan.requiredMissing.isNotEmpty() -> {
+                        val n = updatedPlan.requiredMissing.size
+                        val mb = updatedPlan.totalRequiredMb
+                        val scopeLabel = if (next.runtimeMode == RuntimeMode.OFFLINE_SME2) "On-Device" else "Offline fallback"
+                        emitNotice(
+                            message = "$scopeLabel health check: $n ${if (n == 1) "pack" else "packs"} ($mb MB) needed",
+                            actionLabel = "Download",
+                            onAction = { downloadMissingModels(includeRecommended = false) },
+                        )
+                    }
+                    updatedPlan.unsupportedPairs.isNotEmpty() && next.runtimeMode == RuntimeMode.OFFLINE_SME2 -> {
+                        val pairs = updatedPlan.unsupportedPairs.joinToString(", ") {
+                            ModelRequirementsResolver.formatPairLabel(it)
+                        }
+                        emitNotice("Health check: $pairs requires Server mode (no offline pack)")
+                    }
+                    updatedPlan.isOfflineReady && next.runtimeMode == RuntimeMode.OFFLINE_SME2 -> {
+                        emitNotice("Health check OK · all offline models ready")
+                    }
+                }
             }
         }
         settingsSaveJob?.cancel()
@@ -1297,20 +1428,41 @@ class InterpreterCoordinator(
         updateSettings { it.copy(runtimeMode = mode) }
         _telemetry.update { it.copy(modeUsed = mode, fallbackTriggered = false) }
         val s = _settings.value
-        scope.launch(Dispatchers.Default) {
-            if (mode == RuntimeMode.OFFLINE_SME2) {
-                offlineEngine.warmUp(s.sourceLang, s.targetLang, s)
+        if (mode == RuntimeMode.OFFLINE_SME2) {
+            val plan = ModelRequirementsResolver.resolve(
+                settings = s,
+                packs = packManager.packs.value,
+                triggerReason = "Switched to On-Device mode",
+            )
+            lastPlanTriggerReason = plan.triggerReason
+            _modelDownloadPlan.value = plan
+            if (!plan.isOfflineReady) {
+                _offlineSwitchPromptPlan.value = plan
             } else {
+                _offlineSwitchPromptPlan.value = null
+                launchWarmUpWithProgress(s, resetVadStream = false)
+            }
+        } else {
+            _offlineSwitchPromptPlan.value = null
+            scope.launch(Dispatchers.Default) {
                 if (!s.autoOfflineFallback) {
                     offlineEngine.evictIdleModels()
                 }
-                onlineEngine.warmUp(s.serverUrl, s.apiKey)
             }
+            launchWarmUpWithProgress(s, resetVadStream = false)
         }
     }
 
     fun applyPreset(preset: SpeedQualityPreset) {
+        val prevAsr = _settings.value.offlineAsrModel
         updateSettings { it.withPreset(preset) }
+        val next = _settings.value
+        if (next.runtimeMode == RuntimeMode.OFFLINE_SME2 &&
+            (prevAsr != next.offlineAsrModel || _isListening.value) &&
+            _modelDownloadPlan.value.isOfflineReady
+        ) {
+            launchWarmUpWithProgress(next, resetVadStream = false)
+        }
     }
 
     fun swapLanguages() {
@@ -1328,7 +1480,10 @@ class InterpreterCoordinator(
     }
 
     fun clearConversation() {
+        cancelSessionReplay()
         triggerBargeIn("clear")
+        mergePromptsMutedForSession = false
+        sessionRecorder.startNewSession()
         lastDetectedForeignLang = null
         offlineEngine.resetLanguageMemory()
         _playingPreviewSpeakerId.value = null
@@ -1347,6 +1502,8 @@ class InterpreterCoordinator(
                 nativeSession.resetSpeakers()
                 offlineEngine.clearClonedOfflineVoices()
                 speakerVoiceProfiles.clear()
+                speakerVoiceQuality.clear()
+                speakerOfflineVoiceQuality.clear()
                 enrollingSpeakers.clear()
                 speakerReferenceClips.clear()
                 speakerPreviewClips.clear()
@@ -1446,25 +1603,246 @@ class InterpreterCoordinator(
         if (s.spatialAudioEnabled && s.autoManageJabraSpatial) {
             scope.launch { jabraController.pauseOnBudSpatialForTranslation() }
         }
-        scope.launch(Dispatchers.Default) {
-            runCatching {
-                vadAndEou.ensureLoaded()
-                vadAndEou.resetStreamingState()
+        launchWarmUpWithProgress(s, resetVadStream = true)
+    }
+
+    fun warmUpModels() {
+        launchWarmUpWithProgress(_settings.value, resetVadStream = false, showEvenIfWarm = true)
+    }
+
+    private fun updateWarmupStage(
+        gen: Long,
+        stageId: String,
+        label: String,
+        modelDetail: String,
+        status: ModelWarmupStageStatus,
+        elapsedMs: Long,
+    ) {
+        if (warmupGeneration.get() != gen) return
+        _modelWarmupState.update { cur ->
+            val exists = cur.stages.any { it.id == stageId }
+            val nextStages = if (exists) {
+                cur.stages.map { st ->
+                    if (st.id == stageId) {
+                        st.copy(
+                            label = label,
+                            modelDetail = modelDetail.ifBlank { st.modelDetail },
+                            status = status,
+                            elapsedMs = elapsedMs,
+                        )
+                    } else {
+                        st
+                    }
+                }
+            } else {
+                cur.stages + ModelWarmupStage(
+                    id = stageId,
+                    label = label,
+                    status = status,
+                    elapsedMs = elapsedMs,
+                    modelDetail = modelDetail,
+                )
             }
-            coroutineScope {
-                launch {
-                    runCatching {
-                        speakerEmbedding.warmUp()
-                        assignMutex.withLock {
-                            syncEmbeddingProfileLocked()
+            cur.copy(stages = nextStages)
+        }
+    }
+
+    private fun launchWarmUpWithProgress(
+        s: InterpreterSettings,
+        resetVadStream: Boolean,
+        showEvenIfWarm: Boolean = false,
+    ) {
+        val gen = warmupGeneration.incrementAndGet()
+        warmupJob?.cancel()
+        warmupJob = scope.launch(Dispatchers.Default) {
+            val isOffline = s.runtimeMode == RuntimeMode.OFFLINE_SME2
+            val initialStages = mutableListOf<ModelWarmupStage>()
+            val vadWarm = vadAndEou.isSileroLoaded()
+            initialStages.add(
+                ModelWarmupStage(
+                    id = "vad",
+                    label = "Voice Activity Detection",
+                    modelDetail = "Silero VAD v6",
+                    status = if (vadWarm) ModelWarmupStageStatus.READY else ModelWarmupStageStatus.PENDING,
+                ),
+            )
+            val spkDetail = if (speakerEmbedding.activeProfileName() == "redimnet2") "ReDimNet2-B3" else "CAM++"
+            val spkWarm = speakerEmbedding.isLoaded()
+            initialStages.add(
+                ModelWarmupStage(
+                    id = "speaker_id",
+                    label = "Voice Signature Detection",
+                    modelDetail = spkDetail,
+                    status = if (spkWarm) ModelWarmupStageStatus.READY else ModelWarmupStageStatus.PENDING,
+                ),
+            )
+
+            var hasLocalDiar = false
+            val diarDetail = if (localDiarizer.isSortformerAvailable()) "Sortformer v2.1" else "Local Diarizer"
+            if (isOffline) {
+                if (localDiarizer.isAvailable()) {
+                    hasLocalDiar = true
+                    initialStages.add(
+                        ModelWarmupStage(
+                            id = "diar",
+                            label = "Speaker Separation",
+                            modelDetail = diarDetail,
+                            status = if (localDiarizer.isLoaded()) ModelWarmupStageStatus.READY else ModelWarmupStageStatus.PENDING,
+                        ),
+                    )
+                }
+                for (st in offlineEngine.describeWarmupStages(s.sourceLang, s.targetLang, s)) {
+                    initialStages.add(
+                        ModelWarmupStage(
+                            id = st.id,
+                            label = st.label,
+                            modelDetail = st.modelDetail,
+                            status = if (st.alreadyLoaded) ModelWarmupStageStatus.READY else ModelWarmupStageStatus.PENDING,
+                        ),
+                    )
+                }
+            } else {
+                val serverWarm = onlineEngine.isWarmedUp(s.serverUrl)
+                initialStages.add(
+                    ModelWarmupStage(
+                        id = "server",
+                        label = "Server Connection",
+                        modelDetail = s.serverHostLabel(),
+                        status = if (serverWarm) ModelWarmupStageStatus.READY else ModelWarmupStageStatus.PENDING,
+                    ),
+                )
+            }
+
+            val allAlreadyWarm = initialStages.all { it.status == ModelWarmupStageStatus.READY }
+            if (allAlreadyWarm) {
+                if (resetVadStream) {
+                    runCatching { vadAndEou.resetStreamingState() }
+                }
+                if (showEvenIfWarm) {
+                    _modelWarmupState.value = ModelWarmupState(
+                        active = false,
+                        finishedRecently = true,
+                        mode = s.runtimeMode,
+                        stages = initialStages,
+                        totalElapsedMs = 0L,
+                    )
+                    delay(1_800L)
+                    if (warmupGeneration.get() == gen) {
+                        _modelWarmupState.update { cur ->
+                            if (!cur.active) cur.copy(finishedRecently = false) else cur
                         }
                     }
                 }
-                if (s.runtimeMode == RuntimeMode.OFFLINE_SME2) {
-                    launch { runCatching { localDiarizer.warmUp() } }
-                    launch { runCatching { offlineEngine.warmUp(s.sourceLang, s.targetLang, s) } }
-                } else {
-                    launch { runCatching { onlineEngine.warmUp(s.serverUrl, s.apiKey) } }
+                return@launch
+            }
+
+            val tAllStart = System.nanoTime()
+            _modelWarmupState.value = ModelWarmupState(
+                active = true,
+                finishedRecently = false,
+                mode = s.runtimeMode,
+                stages = initialStages,
+                totalElapsedMs = 0L,
+            )
+
+            if (!vadWarm) {
+                val t0 = System.nanoTime()
+                updateWarmupStage(gen, "vad", "Voice Activity Detection", "Silero VAD v6", ModelWarmupStageStatus.LOADING, 0L)
+                runCatching {
+                    vadAndEou.ensureLoaded()
+                    if (resetVadStream) vadAndEou.resetStreamingState()
+                }
+                val ms = (System.nanoTime() - t0) / 1_000_000L
+                updateWarmupStage(
+                    gen,
+                    "vad",
+                    "Voice Activity Detection",
+                    "Silero VAD v6",
+                    if (vadAndEou.isSileroLoaded()) ModelWarmupStageStatus.READY else ModelWarmupStageStatus.FAILED,
+                    ms,
+                )
+            } else if (resetVadStream) {
+                runCatching { vadAndEou.resetStreamingState() }
+            }
+
+            coroutineScope {
+                if (!spkWarm) {
+                    launch {
+                        val t0 = System.nanoTime()
+                        updateWarmupStage(gen, "speaker_id", "Voice Signature Detection", spkDetail, ModelWarmupStageStatus.LOADING, 0L)
+                        runCatching {
+                            speakerEmbedding.warmUp()
+                            assignMutex.withLock {
+                                syncEmbeddingProfileLocked()
+                            }
+                        }
+                        val ms = (System.nanoTime() - t0) / 1_000_000L
+                        updateWarmupStage(
+                            gen,
+                            "speaker_id",
+                            "Voice Signature Detection",
+                            spkDetail,
+                            if (speakerEmbedding.isLoaded()) ModelWarmupStageStatus.READY else ModelWarmupStageStatus.FAILED,
+                            ms,
+                        )
+                    }
+                }
+                if (isOffline) {
+                    if (hasLocalDiar && !localDiarizer.isLoaded()) {
+                        launch {
+                            val t0 = System.nanoTime()
+                            updateWarmupStage(gen, "diar", "Speaker Separation", diarDetail, ModelWarmupStageStatus.LOADING, 0L)
+                            runCatching { localDiarizer.warmUp() }
+                            val ms = (System.nanoTime() - t0) / 1_000_000L
+                            updateWarmupStage(
+                                gen,
+                                "diar",
+                                "Speaker Separation",
+                                diarDetail,
+                                if (localDiarizer.isLoaded()) ModelWarmupStageStatus.READY else ModelWarmupStageStatus.FAILED,
+                                ms,
+                            )
+                        }
+                    }
+                    launch {
+                        runCatching {
+                            offlineEngine.warmUp(s.sourceLang, s.targetLang, s) { id, label, detail, status, elapsedMs ->
+                                updateWarmupStage(gen, id, label, detail, status, elapsedMs)
+                            }
+                        }
+                    }
+                } else if (!onlineEngine.isWarmedUp(s.serverUrl)) {
+                    val hostLabel = s.serverHostLabel()
+                    launch {
+                        val t0 = System.nanoTime()
+                        updateWarmupStage(gen, "server", "Server Connection", hostLabel, ModelWarmupStageStatus.LOADING, 0L)
+                        runCatching { onlineEngine.warmUp(s.serverUrl, s.apiKey) }
+                        val ms = (System.nanoTime() - t0) / 1_000_000L
+                        updateWarmupStage(
+                            gen,
+                            "server",
+                            "Server Connection",
+                            hostLabel,
+                            if (onlineEngine.isWarmedUp(s.serverUrl)) ModelWarmupStageStatus.READY else ModelWarmupStageStatus.FAILED,
+                            ms,
+                        )
+                    }
+                }
+            }
+
+            if (warmupGeneration.get() != gen) return@launch
+            val totalMs = ((System.nanoTime() - tAllStart) / 1_000_000L).coerceAtLeast(1L)
+            _modelWarmupState.update { cur ->
+                cur.copy(
+                    active = false,
+                    finishedRecently = true,
+                    totalElapsedMs = totalMs,
+                )
+            }
+            delay(1_800L)
+            if (warmupGeneration.get() == gen) {
+                _modelWarmupState.update { cur ->
+                    if (!cur.active) cur.copy(finishedRecently = false) else cur
                 }
             }
         }
@@ -1533,6 +1911,7 @@ class InterpreterCoordinator(
             var forcedFlushReason = "Hard max-utterance boundary"
             var forcedFlushSkipDiar = false
             var forcedFlushGen = 0L
+            var forcedFlushMidTask: MidDiarizeTask? = null
             var diarizeSnapshot: FloatArray? = null
             var diarizeWindowOffset = 0
             var diarizeGen = 0L
@@ -1573,6 +1952,7 @@ class InterpreterCoordinator(
                         (bufSize - lastSingleSpeakerCheckSamples) <= 32_000
                     forcedFlushGen = captureGeneration
                     captureGeneration++
+                    forcedFlushMidTask = activeMidDiarizeTask
                     activeMidDiarizeTask = null
                     forcedFlushReason = if (isHardCap) "Hard max-utterance boundary" else "Monologue streaming boundary"
                     forcedFlushCaptured = speechBuffer.toFloatArray()
@@ -1618,6 +1998,7 @@ class InterpreterCoordinator(
                         capturedBargeInEpoch = bargeInEpoch.get(),
                         skipRedundantDiarization = forcedFlushSkipDiar,
                         captureGen = forcedFlushGen,
+                        inflightMidDiarizeTask = forcedFlushMidTask,
                     ),
                 )
                 return
@@ -1644,12 +2025,11 @@ class InterpreterCoordinator(
                                     lastSingleSpeakerCheckSamples = maxOf(lastSingleSpeakerCheckSamples, checkedUpTo)
                                 }
                             }
-                        } else if (slices.size >= 2 &&
-                            distinctSpks >= 2 &&
-                            !diarRes.hasOverlap
-                        ) {
+                        } else if (slices.size >= 2 && distinctSpks >= 2) {
                             val activeTail = slices.last()
                             val finished = slices.dropLast(1)
+                            val finishedClean = !diarRes.hasOverlap || finished.all { it.overlapRatio <= 0.15f }
+                            if (finishedClean) {
                             val finishedMaxEnd = finished.maxOf { it.endSample }
                             val localKeepFrom = maxOf(activeTail.startSample, finishedMaxEnd).coerceIn(0, snapshot.size)
                             val globalKeepFrom = windowOffset + localKeepFrom
@@ -1693,8 +2073,10 @@ class InterpreterCoordinator(
                                         isReplyAloud = false,
                                         transcriptHint = null,
                                         embeddingPcm16k = seg.corePcm16k,
+                                        overlapRatio = seg.overlapRatio,
                                     )
                                 }
+                            }
                             }
                         }
                     } finally {
@@ -1711,6 +2093,7 @@ class InterpreterCoordinator(
             var immediateMaxReply = false
             var immediateSkipDiar = false
             var immediateFlushGen = 0L
+            var immediateFlushMidTask: MidDiarizeTask? = null
             var immediateReason = "Hard max-utterance boundary (silence branch)"
             val baseSilenceLimit = (s.silenceTimeoutMs / 32).coerceAtLeast(12)
 
@@ -1728,6 +2111,7 @@ class InterpreterCoordinator(
                             (bufSize - lastSingleSpeakerCheckSamples) <= 32_000
                         immediateFlushGen = captureGeneration
                         captureGeneration++
+                        immediateFlushMidTask = activeMidDiarizeTask
                         activeMidDiarizeTask = null
                         immediateReason = if (isHardCap) {
                             "Hard max-utterance boundary (silence branch)"
@@ -1745,9 +2129,11 @@ class InterpreterCoordinator(
                         immediateMaxReply = replyAloudMode
                         replyAloudMode = false
                     } else {
-                        if (silenceFrames == 6 && speechFrames >= 20) {
+                        val smartTurnFrame = s.eouEagerness.smartTurnCheckFrame
+                        val smartTurnThreshold = s.eouEagerness.smartTurnThreshold
+                        if (silenceFrames == smartTurnFrame && speechFrames >= 20) {
                             smartTurnScore = vadAndEou.scoreSmartTurnAudioEou(speechBuffer.backingArray(), speechBuffer.size)
-                            if (smartTurnScore >= 0.78f) {
+                            if (smartTurnScore >= smartTurnThreshold) {
                                 smartTurnComplete = true
                             }
                         }
@@ -1768,6 +2154,7 @@ class InterpreterCoordinator(
                         capturedBargeInEpoch = bargeInEpoch.get(),
                         skipRedundantDiarization = immediateSkipDiar,
                         captureGen = immediateFlushGen,
+                        inflightMidDiarizeTask = immediateFlushMidTask,
                     ),
                 )
                 return
@@ -1775,12 +2162,14 @@ class InterpreterCoordinator(
 
             if (shouldCheckFlush) {
                 if (smartTurnComplete) {
-                    Log.i("LibreTransAudio", "SmartTurn v3 neural EOU flush at 192ms pause (p=${"%.2f".format(smartTurnScore)})")
+                    val pauseMs = s.eouEagerness.smartTurnCheckFrame * 32
+                    Log.i("LibreTransAudio", "SmartTurn v3 neural EOU flush at ${pauseMs}ms pause (p=${"%.2f".format(smartTurnScore)})")
                 }
                 var captured: FloatArray? = null
                 var isReply = false
                 var skipDiar = false
                 var turnGen = 0L
+                var turnMidTask: MidDiarizeTask? = null
                 synchronized(micBufferLock) {
                     if (inSpeech &&
                         (smartTurnComplete ||
@@ -1793,6 +2182,7 @@ class InterpreterCoordinator(
                             (bufSize - lastSingleSpeakerCheckSamples) <= 32_000
                         turnGen = captureGeneration
                         captureGeneration++
+                        turnMidTask = activeMidDiarizeTask
                         activeMidDiarizeTask = null
                         captured = speechBuffer.toFloatArray()
                         speechBuffer.clear()
@@ -1815,6 +2205,7 @@ class InterpreterCoordinator(
                             capturedBargeInEpoch = bargeInEpoch.get(),
                             skipRedundantDiarization = skipDiar,
                             captureGen = turnGen,
+                            inflightMidDiarizeTask = turnMidTask,
                         ),
                     )
                 }
@@ -1884,6 +2275,8 @@ class InterpreterCoordinator(
         isReply: Boolean,
         skipRedundantDiarization: Boolean = false,
         captureGen: Long = 0L,
+        inflightMidDiarizeTask: MidDiarizeTask? = null,
+        isSessionReplay: Boolean = false,
     ) {
         val s = _settings.value
         val canDiarizeOnline = s.runtimeMode == RuntimeMode.ONLINE_SPEACHES &&
@@ -1892,7 +2285,7 @@ class InterpreterCoordinator(
         var effectiveSkipDiar = skipRedundantDiarization
         var reusedLocalResult: LocalDiarizationResult? = null
         if (!isReply && !effectiveSkipDiar && !canDiarizeOnline && canDiarizeLocal && captureGen != 0L) {
-            val inflight = activeMidDiarizeTask
+            val inflight = inflightMidDiarizeTask ?: activeMidDiarizeTask
             if (inflight != null &&
                 inflight.gen == captureGen &&
                 (captured.size - inflight.checkedUpTo) <= 24_000
@@ -1915,18 +2308,22 @@ class InterpreterCoordinator(
         if (!isReply && !effectiveSkipDiar && captured.size >= 25_600 && (canDiarizeOnline || canDiarizeLocal)) {
             var localOverlapFlag = false
             var usedLocalDetailed = false
+            var knownSpeakerIds: List<Int?> = emptyList()
             val slices = if (canDiarizeOnline) {
-                onlineEngine.diarizeOnline(captured, s, buildOrderedSpeakerReferences())
-                    ?: if (canDiarizeLocal) {
-                        val res = reusedLocalResult ?: withContext(Dispatchers.Default) {
-                            localDiarizer.diarize16kDetailed(captured, thermalThreadCount(s))
-                        }
-                        localOverlapFlag = res.hasOverlap
-                        usedLocalDetailed = true
-                        res.slices
-                    } else {
-                        emptyList()
+                val onlineDetailed = onlineEngine.diarizeOnlineDetailed(captured, s, buildOrderedSpeakerReferences())
+                if (onlineDetailed != null) {
+                    knownSpeakerIds = onlineDetailed.knownSpeakerIds
+                    onlineDetailed.slices
+                } else if (canDiarizeLocal) {
+                    val res = reusedLocalResult ?: withContext(Dispatchers.Default) {
+                        localDiarizer.diarize16kDetailed(captured, thermalThreadCount(s))
                     }
+                    localOverlapFlag = res.hasOverlap
+                    usedLocalDetailed = true
+                    res.slices
+                } else {
+                    emptyList()
+                }
             } else {
                 val res = reusedLocalResult ?: withContext(Dispatchers.Default) {
                     localDiarizer.diarize16kDetailed(captured, thermalThreadCount(s))
@@ -1943,6 +2340,91 @@ class InterpreterCoordinator(
             }
             if (overlapDetected && s.overlapSeparationEnabled) {
                 val orderedRefs = buildOrderedSpeakerReferences()
+                val cleanSoloIndices = slices.indices.filter { idx ->
+                    val seg = slices[idx]
+                    seg.overlapRatio <= 0.10f && seg.corePcm16k.size >= 8_000
+                }
+                val overlappingSpans = computeMergedOverlapSpans(slices, captured.size)
+                val useHybridWindowSep = slices.size >= 2 &&
+                    cleanSoloIndices.isNotEmpty() &&
+                    overlappingSpans.isNotEmpty() &&
+                    (distinctSpeakers >= 3 || captured.size > 96_000)
+
+                if (useHybridWindowSep) {
+                    val dispatchedOverlap = HashSet<Int>()
+                    for (idx in slices.indices) {
+                        val seg = slices[idx]
+                        if (seg.overlapRatio <= 0.10f && seg.corePcm16k.size >= 8_000) {
+                            processSpeechTurn(
+                                pcm16k = seg.pcm16k,
+                                isReplyAloud = false,
+                                transcriptHint = null,
+                                embeddingPcm16k = seg.corePcm16k,
+                                speakerIdHint = knownSpeakerIds.getOrNull(idx),
+                                overlapRatio = seg.overlapRatio,
+                            )
+                        } else {
+                            val ovIdx = overlappingSpans.indexOfFirst { (ovS, ovE) ->
+                                minOf(seg.endSample, ovE) > maxOf(seg.startSample, ovS)
+                            }
+                            if (ovIdx >= 0 && dispatchedOverlap.add(ovIdx)) {
+                                val (ovS, ovE) = overlappingSpans[ovIdx]
+                                val winStart = (ovS - 4_000).coerceAtLeast(0)
+                                val winEnd = (ovE + 4_000).coerceAtMost(captured.size)
+                                if (winEnd - winStart >= 8_000) {
+                                    val ovChunk = captured.copyOfRange(winStart, winEnd)
+                                    val separated = speechSeparator.separateOverlappingSpeech(
+                                        mixture16k = ovChunk,
+                                        settings = s,
+                                        overlappingSpeakerCount = 2,
+                                        speakerReferences = orderedRefs,
+                                        focusedSpeakerId = _focusedSpeakerId.value,
+                                        numThreads = thermalThreadCount(s),
+                                    )
+                                    if (separated != null && separated.stems16k.isNotEmpty()) {
+                                        Log.i(
+                                            "LibreTransSep",
+                                            "Hybrid overlap window [${winStart / 16}..${winEnd / 16}ms] separated via ${separated.engineName} into ${separated.stems16k.size} stems in ${separated.elapsedMs}ms",
+                                        )
+                                        separated.stems16k.forEachIndexed { sIdx, stem ->
+                                            processSpeechTurn(
+                                                pcm16k = stem,
+                                                isReplyAloud = false,
+                                                transcriptHint = null,
+                                                speakerIdHint = separated.speakerHintIds.getOrNull(sIdx),
+                                                overlapRatio = 0.25f,
+                                                isSeparatedStem = true,
+                                                isSessionReplay = isSessionReplay,
+                                            )
+                                        }
+                                    } else {
+                                        processSpeechTurn(
+                                            pcm16k = seg.pcm16k,
+                                            isReplyAloud = false,
+                                            transcriptHint = null,
+                                            embeddingPcm16k = seg.corePcm16k.takeIf { it.size >= 3_200 },
+                                            speakerIdHint = knownSpeakerIds.getOrNull(idx),
+                                            overlapRatio = seg.overlapRatio,
+                                            isSessionReplay = isSessionReplay,
+                                        )
+                                    }
+                                }
+                            } else if (ovIdx < 0) {
+                                processSpeechTurn(
+                                    pcm16k = seg.pcm16k,
+                                    isReplyAloud = false,
+                                    transcriptHint = null,
+                                    embeddingPcm16k = seg.corePcm16k.takeIf { it.size >= 3_200 },
+                                    speakerIdHint = knownSpeakerIds.getOrNull(idx),
+                                    overlapRatio = seg.overlapRatio,
+                                    isSessionReplay = isSessionReplay,
+                                )
+                            }
+                        }
+                    }
+                    return
+                }
+
                 val separated = speechSeparator.separateOverlappingSpeech(
                     mixture16k = captured,
                     settings = s,
@@ -1964,6 +2446,8 @@ class InterpreterCoordinator(
                             transcriptHint = null,
                             speakerIdHint = hintId,
                             overlapRatio = 0.25f,
+                            isSeparatedStem = true,
+                            isSessionReplay = isSessionReplay,
                         )
                     }
                     return
@@ -1971,19 +2455,67 @@ class InterpreterCoordinator(
             }
             if (slices.size >= 2 && distinctSpeakers >= 2) {
                 Log.i("LibreTransDiarize", "Neural diarization split post-VAD turn into ${slices.size} speaker segments")
-                slices.forEach { seg ->
+                slices.forEachIndexed { idx, seg ->
                     processSpeechTurn(
                         pcm16k = seg.pcm16k,
                         isReplyAloud = false,
                         transcriptHint = null,
-                        embeddingPcm16k = seg.corePcm16k,
-                        overlapRatio = if (seg.corePcm16k.size < seg.pcm16k.size * 7 / 10) 0.35f else 0f,
+                        embeddingPcm16k = seg.corePcm16k.takeIf { it.size >= 3_200 },
+                        speakerIdHint = knownSpeakerIds.getOrNull(idx),
+                        overlapRatio = seg.overlapRatio,
+                        isSessionReplay = isSessionReplay,
                     )
                 }
                 return
             }
+            if (slices.size == 1) {
+                val only = slices[0]
+                processSpeechTurn(
+                    pcm16k = captured,
+                    isReplyAloud = isReply,
+                    transcriptHint = null,
+                    embeddingPcm16k = only.corePcm16k.takeIf { it.size >= 3_200 },
+                    speakerIdHint = knownSpeakerIds.getOrNull(0),
+                    overlapRatio = only.overlapRatio,
+                    isSessionReplay = isSessionReplay,
+                )
+                return
+            }
         }
-        processSpeechTurn(captured, isReplyAloud = isReply, transcriptHint = null)
+        processSpeechTurn(captured, isReplyAloud = isReply, transcriptHint = null, isSessionReplay = isSessionReplay)
+    }
+
+    private fun computeMergedOverlapSpans(
+        slices: List<DiarizedTurnSlice>,
+        maxSamples: Int,
+        minOverlapSamples: Int = 3_200,
+    ): List<Pair<Int, Int>> {
+        if (slices.size < 2) return emptyList()
+        val raw = ArrayList<Pair<Int, Int>>()
+        for (i in slices.indices) {
+            val a = slices[i]
+            for (j in i + 1 until slices.size) {
+                val b = slices[j]
+                if (a.localSpeaker == b.localSpeaker) continue
+                val ovS = maxOf(a.startSample, b.startSample).coerceIn(0, maxSamples)
+                val ovE = minOf(a.endSample, b.endSample).coerceIn(ovS, maxSamples)
+                if (ovE - ovS >= minOverlapSamples) {
+                    raw.add(ovS to ovE)
+                }
+            }
+        }
+        if (raw.isEmpty()) return emptyList()
+        raw.sortBy { it.first }
+        val merged = ArrayList<Pair<Int, Int>>(raw.size)
+        for ((s, e) in raw) {
+            val last = merged.lastOrNull()
+            if (last != null && s <= last.second + 8_000) {
+                merged[merged.lastIndex] = last.first to maxOf(last.second, e)
+            } else {
+                merged.add(s to e)
+            }
+        }
+        return merged
     }
 
     fun triggerBargeIn(reason: String = "manual") {
@@ -2309,6 +2841,8 @@ class InterpreterCoordinator(
         embeddingPcm16k: FloatArray? = null,
         speakerIdHint: Int? = null,
         overlapRatio: Float = 0f,
+        isSeparatedStem: Boolean = false,
+        isSessionReplay: Boolean = false,
     ) {
         val s = _settings.value
         val src = if (isReplyAloud) s.targetLang else s.sourceLang
@@ -2361,11 +2895,22 @@ class InterpreterCoordinator(
                 val (speechRms, _) = estimateRmsAndPeak(cleanSpeech)
                 val speechDurMs = vadTrim.activeSpeechMs.coerceAtLeast((cleanSpeech.size * 1000L) / 16_000L)
                 val passerByThreshold = maxOf(0.020f, ambientFloorRms * 1.6f)
-                val isPasserBy = !isReplyAloud && speechDurMs in 320L..900L && speechRms < passerByThreshold
+                val isPasserBy = !isReplyAloud &&
+                    speakerIdHint == null &&
+                    !isSeparatedStem &&
+                    speechDurMs in 320L..900L &&
+                    speechRms < passerByThreshold
                 assignedPasserBy = isPasserBy
 
                 val embInput = embeddingPcm16k?.takeIf { it.size >= 3200 } ?: cleanSpeech
                 val snrDb = estimateSnrDb(embInput)
+                val isCleanSoloReference = !isSeparatedStem && overlapRatio <= 0.08f && snrDb >= 6.5f
+                val voiceCloneSource = when {
+                    !isCleanSoloReference -> null
+                    embeddingPcm16k != null && embeddingPcm16k.size >= 40_000 -> embeddingPcm16k
+                    overlapRatio <= 0.05f && cleanSpeech.size >= 40_000 -> cleanSpeech
+                    else -> null
+                }
                 if (!isPasserBy && embInput.size >= 3200) {
                     synchronized(turnRawSpeechLock) {
                         turnRawSpeechCache[turnId] = if (embInput.size > 48_000) embInput.copyOfRange(0, 48_000) else embInput.copyOf()
@@ -2381,7 +2926,7 @@ class InterpreterCoordinator(
                     null
                 }
                 val (assignment, trackId, myTrackEpoch, speakerLabel, hasDir) = assignMutex.withLock {
-                    if ((transcriptHint == null && !_isListening.value) || bargeInEpoch.get() != turnBargeInEpoch) {
+                    if ((!isSessionReplay && transcriptHint == null && !_isListening.value) || bargeInEpoch.get() != turnBargeInEpoch) {
                         _turns.update { list -> list.filterNot { it.id == turnId } }
                         return@launch
                     }
@@ -2469,13 +3014,13 @@ class InterpreterCoordinator(
                     val dir = !isPasserBy && assigned.hasDirection && s.spatialAudioEnabled && !routeStatus.value.scoDowngradeDetected
 
                     if (!isPasserBy) {
-                        if (embInput.size >= 4_800) {
+                        if (embInput.size >= 4_800 && !isSeparatedStem) {
                             val prevClip = speakerPreviewClips[tid]
-                            if (prevClip == null || (prevClip.size < 36_000 && embInput.size > prevClip.size && overlapRatio < 0.2f)) {
+                            if (prevClip == null || (prevClip.size < 36_000 && embInput.size > prevClip.size && overlapRatio < 0.12f)) {
                                 speakerPreviewClips[tid] = if (embInput.size > 48_000) embInput.copyOfRange(0, 48_000) else embInput.copyOf()
                             }
                         }
-                        if (embInput.size >= 16_000) {
+                        if (isCleanSoloReference && embInput.size >= 16_000) {
                             val existingRef = speakerReferenceClips[tid]
                             if (existingRef == null || existingRef.size < 48_000) {
                                 if (existingRef == null) evictOldestSpeakerRefIfFull(protectId = tid)
@@ -2514,7 +3059,8 @@ class InterpreterCoordinator(
                             )
                         }
                         val matchId = assigned.possibleMatchSpeakerId?.let { resolveLiveSpeakerId(it) }
-                        if (assigned.isNew && matchId != null && matchId != tid) {
+                        val allowMergePrompts = _settings.value.speakerMergePromptsEnabled && !mergePromptsMutedForSession
+                        if (allowMergePrompts && assigned.isNew && matchId != null && matchId != tid) {
                             val pairKey = (tid.toLong() shl 32) or (matchId.toLong() and 0xFFFF_FFFFL)
                             if (!dismissedMergePairs.contains(pairKey)) {
                                 _mergePrompts.update { list ->
@@ -2574,7 +3120,7 @@ class InterpreterCoordinator(
                     try {
                         prevTrackJob?.join()
                         if (bargeInEpoch.get() != turnBargeInEpoch ||
-                            (transcriptHint == null && !_isListening.value) ||
+                            (!isSessionReplay && transcriptHint == null && !_isListening.value) ||
                             (!isPasserBy && trackEpochCounter.get() != myTrackEpoch)
                         ) {
                             return@launch
@@ -2594,7 +3140,9 @@ class InterpreterCoordinator(
                             isReplyAloud = isReplyAloud,
                             transcriptHint = transcriptHint,
                             suppressPlayback = isPasserBy || !s.readAloud,
-                            requireListening = true,
+                            requireListening = !isSessionReplay,
+                            voiceCloneSource = voiceCloneSource,
+                            voiceCloneSnrDb = snrDb,
                         )
 
                         val liveSpeakerId = if (isPasserBy) PASSER_BY_TRACK_ID else resolveLiveSpeakerId(trackId)
@@ -2612,7 +3160,7 @@ class InterpreterCoordinator(
                         }
 
                         val cancelledByEpoch = bargeInEpoch.get() != turnBargeInEpoch ||
-                            (transcriptHint == null && !_isListening.value) ||
+                            (!isSessionReplay && transcriptHint == null && !_isListening.value) ||
                             (!isPasserBy && (trackEpochCounter.get() != myTrackEpoch || liveSpeakerId == null))
                         if (cancelledByEpoch) {
                             _turns.update { list ->
@@ -2643,6 +3191,31 @@ class InterpreterCoordinator(
                             ?: src
                         if (!isReplyAloud && resolvedSrc != "auto" && resolvedSrc != tgt) {
                             lastDetectedForeignLang = resolvedSrc
+                        }
+
+                        if (!isSessionReplay && _settings.value.recordSessionsForReplay && !res.bailedBackchannel) {
+                            val recordAudio = pcm16k.copyOf()
+                            val recordSettings = _settings.value
+                            val recordSpeakerId = if (isPasserBy) PASSER_BY_TRACK_ID else (resolveLiveSpeakerId(trackId) ?: trackId)
+                            val recordSpeakerLabel = speakerNames[recordSpeakerId] ?: speakerLabel
+                            scope.launch(Dispatchers.IO) {
+                                runCatching {
+                                    sessionRecorder.recordTurn(
+                                        pcm16k = recordAudio,
+                                        turnId = turnId,
+                                        speakerId = recordSpeakerId,
+                                        speakerLabel = recordSpeakerLabel,
+                                        sourceLang = resolvedSrc,
+                                        targetLang = tgt,
+                                        sourceTranscript = res.sourceTranscript,
+                                        translatedText = res.translatedText,
+                                        engineMode = res.telemetry.modeUsed.id,
+                                        isReplyAloud = isReplyAloud,
+                                        settings = recordSettings,
+                                    )
+                                    _recordedSessions.value = sessionRecorder.listSessions()
+                                }
+                            }
                         }
 
                         if (res.bailedBackchannel || !res.ok) {
@@ -2692,16 +3265,25 @@ class InterpreterCoordinator(
                             (res.telemetry.modeUsed == RuntimeMode.ONLINE_SPEACHES && speakerVoiceProfiles.containsKey(effId)) ||
                                 (res.telemetry.modeUsed == RuntimeMode.OFFLINE_SME2 && offlineEngine.hasClonedOfflineVoice(effId))
                             )
+                        val offCloneClip = voiceCloneSource
+                        val offQuality = if (offCloneClip != null) {
+                            (offCloneClip.size.coerceAtMost(96_000) / 16_000f) * snrDb.coerceIn(6f, 30f)
+                        } else {
+                            0f
+                        }
+                        val prevOffQuality = speakerOfflineVoiceQuality[effId] ?: 0f
+                        val shouldEnrollOffline = offCloneClip != null &&
+                            (!offlineEngine.hasClonedOfflineVoice(effId) || (prevOffQuality < 70f && offQuality > prevOffQuality * 1.35f))
                         if (!isPasserBy &&
                             res.telemetry.modeUsed == RuntimeMode.OFFLINE_SME2 &&
                             s.voiceCloningEnabled &&
                             offlineEngine.isOfflineVoiceCloningAvailable() &&
-                            !offlineEngine.hasClonedOfflineVoice(effId) &&
-                            cleanSpeech.size >= 48_000 &&
+                            shouldEnrollOffline &&
                             res.sourceTranscript.isNotBlank()
                         ) {
-                            val cloneClip = cleanSpeech.copyOf()
+                            val cloneClip = offCloneClip.copyOf()
                             val cloneText = res.sourceTranscript
+                            val isUpgrade = offlineEngine.hasClonedOfflineVoice(effId)
                             val cloneLang = if (src == "auto") {
                                 OfflineSme2Engine.detectSpokenLangFromTranscript(
                                     transcript = cloneText,
@@ -2712,7 +3294,8 @@ class InterpreterCoordinator(
                                 src
                             }
                             scope.launch(Dispatchers.Default) {
-                                if (offlineEngine.enrollOfflineSpeakerVoice(effId, cloneClip, cloneText, cloneLang)) {
+                                if (offlineEngine.enrollOfflineSpeakerVoice(effId, cloneClip, cloneText, cloneLang, forceUpgrade = isUpgrade)) {
+                                    speakerOfflineVoiceQuality[effId] = offQuality
                                     val liveNow = resolveLiveSpeakerId(effId)
                                     if (liveNow != null) {
                                         _speakers.update { map ->
@@ -2870,19 +3453,37 @@ class InterpreterCoordinator(
         val fifth: E,
     )
 
+    private fun normalizeVoiceReference16k(pcm16k: FloatArray): FloatArray {
+        val clipped = if (pcm16k.size > 96_000) pcm16k.copyOfRange(0, 96_000) else pcm16k.copyOf()
+        val (rms, _) = estimateRmsAndPeak(clipped)
+        if (!rms.isFinite() || rms <= 1e-4f) return clipped
+        val gain = (0.12f / rms).coerceIn(0.35f, 5.0f)
+        for (i in clipped.indices) {
+            clipped[i] = (clipped[i] * gain).coerceIn(-0.95f, 0.95f)
+        }
+        return clipped
+    }
+
     private fun maybeEnrollVoiceProfileAsync(
         trackId: Int,
-        cleanSpeech: FloatArray,
+        cleanSoloSpeech: FloatArray?,
+        snrDb: Float,
         settings: InterpreterSettings,
     ) {
         if (trackId < 0 || !settings.voiceCloningEnabled) return
-        if (speakerVoiceProfiles.containsKey(trackId)) return
-        if (cleanSpeech.size < 48_000) return
-        val (rms, peak) = estimateRmsAndPeak(cleanSpeech)
-        if (rms < 0.012f || peak > 0.995f) return
+        if (cleanSoloSpeech == null || cleanSoloSpeech.size < 40_000) return
+        val (rms, peak) = estimateRmsAndPeak(cleanSoloSpeech)
+        if (rms < 0.012f || peak > 0.995f || snrDb < 6.5f) return
+        val durSec = cleanSoloSpeech.size.coerceAtMost(96_000) / 16_000f
+        val newQuality = durSec * snrDb.coerceIn(6.5f, 30f)
+        val prevQuality = speakerVoiceQuality[trackId] ?: 0f
+        val alreadyEnrolled = speakerVoiceProfiles.containsKey(trackId)
+        if (alreadyEnrolled && (prevQuality >= 70f || newQuality <= prevQuality * 1.35f)) {
+            return
+        }
         if (!enrollingSpeakers.add(trackId)) return
 
-        val enrollCopy = cleanSpeech.copyOf()
+        val enrollCopy = normalizeVoiceReference16k(cleanSoloSpeech)
         val profileName = "${sessionProfilePrefix}_spk_$trackId"
         scope.launch(Dispatchers.IO) {
             try {
@@ -2896,13 +3497,14 @@ class InterpreterCoordinator(
                     val liveId = resolveLiveSpeakerId(trackId)
                     if (liveId != null) {
                         speakerVoiceProfiles[liveId] = profileName
+                        speakerVoiceQuality[liveId] = newQuality
                         _speakers.update { map ->
                             val prev = map[liveId] ?: return@update map
                             map + (liveId to prev.copy(isVoiceCloned = true))
                         }
                         Log.i(
                             "LibreTransSpeaker",
-                            "Async enrolled voice profile '$profileName' for Speaker ${liveId + 1} (${enrollCopy.size / 16}ms, rms=${"%.3f".format(rms)})",
+                            "Async enrolled clean-core voice profile '$profileName' for Speaker ${liveId + 1} (${enrollCopy.size / 16}ms, snr=${"%.1f".format(snrDb)}dB, upgrade=$alreadyEnrolled)",
                         )
                     }
                 }
@@ -2928,6 +3530,8 @@ class InterpreterCoordinator(
         suppressPlayback: Boolean = false,
         preTrimmedVad: VadResult? = null,
         requireListening: Boolean = true,
+        voiceCloneSource: FloatArray? = null,
+        voiceCloneSnrDb: Float = 14f,
     ): EngineTurnResult {
         val s = _settings.value
         val trackEpochCounter = trackEpochs.computeIfAbsent(trackId) { AtomicLong(trackEpoch) }
@@ -2941,8 +3545,8 @@ class InterpreterCoordinator(
         var chunkIsOffline = s.runtimeMode == RuntimeMode.OFFLINE_SME2
 
         val clonedVoiceProfile: String? = if (trackId >= 0) speakerVoiceProfiles[trackId] else null
-        if (!suppressPlayback && trackId >= 0 && s.runtimeMode == RuntimeMode.ONLINE_SPEACHES && clonedVoiceProfile == null) {
-            maybeEnrollVoiceProfileAsync(trackId, pcm16k, s)
+        if (!suppressPlayback && trackId >= 0 && s.runtimeMode == RuntimeMode.ONLINE_SPEACHES && voiceCloneSource != null) {
+            maybeEnrollVoiceProfileAsync(trackId, voiceCloneSource, voiceCloneSnrDb, s)
         }
 
         val turnAudioAcc = FloatArrayBuilder(24_000)
@@ -3309,6 +3913,126 @@ class InterpreterCoordinator(
         }
     }
 
+    private fun refreshModelPlanAndStorage() {
+        _storageStatus.value = packManager.getStorageStatus()
+        _modelDownloadPlan.value = ModelRequirementsResolver.resolve(
+            settings = _settings.value,
+            packs = packManager.packs.value,
+            triggerReason = lastPlanTriggerReason,
+        )
+    }
+
+    fun refreshStorageStatus() {
+        scope.launch(Dispatchers.IO) {
+            _storageStatus.value = packManager.getStorageStatus()
+        }
+    }
+
+    fun refreshRecordedSessions() {
+        scope.launch(Dispatchers.IO) {
+            _recordedSessions.value = sessionRecorder.listSessions()
+        }
+    }
+
+    fun cancelSessionReplay() {
+        sessionReplayJob?.cancel()
+        sessionReplayJob = null
+        if (_sessionReplayProgress.value.active) {
+            _sessionReplayProgress.value = SessionReplayProgress()
+        }
+    }
+
+    fun replaySavedSession(sessionId: String) {
+        cancelSessionReplay()
+        if (_isListening.value) {
+            stopListening()
+        }
+        clearConversation()
+        val s = _settings.value
+        launchWarmUpWithProgress(s, resetVadStream = false)
+        sessionReplayJob = scope.launch(Dispatchers.Default) {
+            try {
+                val turnsToReplay = withContext(Dispatchers.IO) {
+                    sessionRecorder.loadSessionTurns(sessionId)
+                }
+                if (turnsToReplay.isEmpty()) {
+                    emitNotice("Saved session has no audio turns")
+                    return@launch
+                }
+                val total = turnsToReplay.size
+                for ((idx, pair) in turnsToReplay.withIndex()) {
+                    val (meta, pcm16k) = pair
+                    _sessionReplayProgress.value = SessionReplayProgress(
+                        active = true,
+                        sessionId = sessionId,
+                        currentTurn = idx + 1,
+                        totalTurns = total,
+                        statusLabel = "Replaying turn ${idx + 1}/$total",
+                    )
+                    dispatchTurnWithOptionalDiarization(
+                        captured = pcm16k,
+                        isReply = meta.isReplyAloud,
+                        skipRedundantDiarization = false,
+                        captureGen = 0L,
+                        inflightMidDiarizeTask = null,
+                        isSessionReplay = true,
+                    )
+                    delay(150L)
+                    var waitedMs = 0L
+                    while (inFlightTranslatingCount.get() > 0 && waitedMs < 30_000L) {
+                        delay(100L)
+                        waitedMs += 100L
+                    }
+                    delay(250L)
+                }
+                emitNotice("Finished replaying $total turn(s)")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                Log.w("LibreTrans", "Session replay failed: ${t.message}")
+                emitNotice("Replay failed: ${t.message ?: "error"}")
+            } finally {
+                _sessionReplayProgress.value = SessionReplayProgress()
+            }
+        }
+    }
+
+    fun exportSavedSessionToFile(sessionId: String, destFile: File, onComplete: (Boolean) -> Unit = {}) {
+        scope.launch(Dispatchers.IO) {
+            val ok = sessionRecorder.exportSessionBundleToZip(sessionId, destFile)
+            if (ok) {
+                emitNotice("Exported eval bundle ${destFile.name}")
+            } else {
+                emitNotice("Failed to export session")
+            }
+            onComplete(ok)
+        }
+    }
+
+    fun deleteSavedSession(sessionId: String) {
+        if (_sessionReplayProgress.value.sessionId == sessionId) {
+            cancelSessionReplay()
+        }
+        scope.launch(Dispatchers.IO) {
+            sessionRecorder.deleteSession(sessionId)
+            _recordedSessions.value = sessionRecorder.listSessions()
+            emitNotice("Deleted saved session")
+        }
+    }
+
+    fun deleteAllSavedSessions() {
+        cancelSessionReplay()
+        scope.launch(Dispatchers.IO) {
+            sessionRecorder.deleteAllSessions()
+            _recordedSessions.value = emptyList()
+            emitNotice("Cleared all saved sessions")
+        }
+    }
+
+    fun dismissOfflineSwitchPrompt() {
+        _offlineSwitchPromptPlan.value = null
+    }
+
     private fun invalidateAllModelCaches() {
         offlineEngine.invalidateModelCache()
         speechSeparator.invalidateModelCache()
@@ -3316,6 +4040,7 @@ class InterpreterCoordinator(
         localDiarizer.invalidateCache()
         scope.launch(Dispatchers.IO) {
             refreshAvailableOfflinePairs()
+            refreshModelPlanAndStorage()
         }
     }
 
@@ -3333,8 +4058,88 @@ class InterpreterCoordinator(
                 invalidateAllModelCaches()
                 emitNotice("Verified & installed ${it.name}")
             }.onFailure { err ->
+                refreshStorageStatus()
                 emitNotice("Download failed: ${err.message}")
             }
+        }
+    }
+
+    fun downloadMissingModels(includeRecommended: Boolean = false) {
+        val plan = ModelRequirementsResolver.resolve(
+            settings = _settings.value,
+            packs = packManager.packs.value,
+            triggerReason = lastPlanTriggerReason,
+        )
+        val ids = if (includeRecommended) plan.allMissingIds else plan.requiredMissingIds
+        if (ids.isEmpty()) {
+            emitNotice("All needed offline models are already installed")
+            return
+        }
+        downloadModelPacks(ids)
+    }
+
+    fun downloadModelPacks(packIds: List<String>) {
+        if (packIds.isEmpty()) return
+        if (batchDownloadJob?.isActive == true) {
+            emitNotice("Model download already in progress")
+            return
+        }
+        val baseUrl = _settings.value.modelPackBaseUrl
+        batchDownloadJob = scope.launch {
+            val result = packManager.downloadPacks(packIds, baseUrl)
+            if (result.succeededIds.isNotEmpty()) {
+                invalidateAllModelCaches()
+            } else {
+                refreshStorageStatus()
+            }
+            when {
+                result.insufficientSpace != null -> {
+                    val sp = result.insufficientSpace
+                    emitNotice("Not enough storage: need ${sp.totalNeededMb} MB, ${sp.availableMb} MB free")
+                }
+                result.cancelled -> emitNotice("Model downloads cancelled")
+                result.allSucceeded -> {
+                    emitNotice("Installed ${result.succeededIds.size} offline model pack(s)")
+                    if (_settings.value.runtimeMode == RuntimeMode.OFFLINE_SME2) {
+                        launchWarmUpWithProgress(_settings.value, resetVadStream = false)
+                    }
+                }
+                else -> {
+                    val failCount = result.failedErrors.size
+                    val firstErr = result.failedErrors.values.firstOrNull().orEmpty()
+                    emitNotice(
+                        if (failCount == 1) "Download failed: $firstErr"
+                        else "$failCount packs failed — tap Retry or import from file"
+                    )
+                }
+            }
+        }
+    }
+
+    fun cancelModelDownloads() {
+        packManager.cancelAllDownloads()
+        batchDownloadJob?.cancel()
+        batchDownloadJob = null
+    }
+
+    fun cancelSingleModelDownload(packId: String) {
+        packManager.cancelPackDownload(packId)
+    }
+
+    fun retryFailedModelDownloads() {
+        val failedIds = packManager.queueState.value.failedPackErrors.keys.toList()
+            .ifEmpty {
+                packManager.packs.value
+                    .filter {
+                        it.state == com.libretrans.domain.ModelPackState.FAILED ||
+                            it.state == com.libretrans.domain.ModelPackState.CHECKSUM_MISMATCH
+                    }
+                    .map { it.id }
+            }
+        if (failedIds.isNotEmpty()) {
+            downloadModelPacks(failedIds)
+        } else {
+            downloadMissingModels(includeRecommended = false)
         }
     }
 
@@ -3345,6 +4150,7 @@ class InterpreterCoordinator(
                 invalidateAllModelCaches()
                 emitNotice("Imported & verified ${it.name}")
             }.onFailure { err ->
+                refreshStorageStatus()
                 emitNotice("Import failed: ${err.message}")
             }
         }

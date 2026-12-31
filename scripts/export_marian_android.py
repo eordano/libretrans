@@ -33,6 +33,23 @@ ET_DIR = ROOT / "models" / "executorch"
 ENC_SEQ_LEN = 64
 DEC_SEQ_LEN = 48
 
+HF_REPO_OVERRIDES = {
+    ("lt", "en"): "Helsinki-NLP/opus-mt-tc-big-lt-en",
+    ("en", "lt"): "Helsinki-NLP/opus-mt-tc-big-en-lt",
+}
+
+
+def ensure_hf_checkpoint(src: str, tgt: str, hf_dir: Path):
+    if (hf_dir / "config.json").exists() and (hf_dir / "source.spm").exists():
+        return
+    repo_id = HF_REPO_OVERRIDES.get((src, tgt), f"Helsinki-NLP/opus-mt-{src}-{tgt}")
+    print(f"  downloading {repo_id} -> {hf_dir}", flush=True)
+    hf_dir.mkdir(parents=True, exist_ok=True)
+    tok = AutoTokenizer.from_pretrained(repo_id)
+    tok.save_pretrained(str(hf_dir))
+    model = AutoModelForSeq2SeqLM.from_pretrained(repo_id)
+    model.save_pretrained(str(hf_dir))
+
 
 class MarianStepDecoder(torch.nn.Module):
     def __init__(self, model):
@@ -92,7 +109,7 @@ def export_pair(src: str, tgt: str, sample_text: str):
     print(f"=== Exporting ExecuTorch XNNPACK decoder for {src}->{tgt} ===", flush=True)
     extract_sp_json(hf_dir, sp_json)
 
-    model = AutoModelForSeq2SeqLM.from_pretrained(str(hf_dir)).eval().cpu()
+    model = AutoModelForSeq2SeqLM.from_pretrained(str(hf_dir)).float().eval().cpu()
     tok = AutoTokenizer.from_pretrained(str(hf_dir))
     wrapper = MarianStepDecoder(model).eval()
 
@@ -330,7 +347,7 @@ def export_pair_kv_int8(src: str, tgt: str, sample_text: str):
     print(f"=== Exporting KV-Cache INT8 XNNPACK MarianMT for {src}->{tgt} ===", flush=True)
     extract_sp_json(hf_dir, sp_json)
 
-    model = AutoModelForSeq2SeqLM.from_pretrained(str(hf_dir)).eval().cpu()
+    model = AutoModelForSeq2SeqLM.from_pretrained(str(hf_dir)).float().eval().cpu()
     tok = AutoTokenizer.from_pretrained(str(hf_dir))
     cfg = model.config
     n_layers = int(cfg.decoder_layers)
@@ -401,10 +418,11 @@ def export_pair_kv_int4(src: str, tgt: str, sample_text: str):
     sp_json = ET_DIR / f"opus_mt_{src}_{tgt}_sp.json"
 
     print(f"=== Exporting Target-Pruned KV-Cache 8da4w INT4 + Int8Embed + TopK(4) MarianMT for {src}->{tgt} ===", flush=True)
+    ensure_hf_checkpoint(src, tgt, hf_dir)
     extract_sp_json(hf_dir, sp_json)
 
     vocab = json.loads((hf_dir / "vocab.json").read_text())
-    model = AutoModelForSeq2SeqLM.from_pretrained(str(hf_dir)).eval().cpu()
+    model = AutoModelForSeq2SeqLM.from_pretrained(str(hf_dir)).float().eval().cpu()
     tok = AutoTokenizer.from_pretrained(str(hf_dir))
     cfg = model.config
     n_layers = int(cfg.decoder_layers)
@@ -480,17 +498,30 @@ def export_pair_kv_int4(src: str, tgt: str, sample_text: str):
 
 
 def main():
+    global ET_DIR
     parser = argparse.ArgumentParser()
     parser.add_argument("--kv-int8", action="store_true", help="Export 1-token KV-cached INT8 + FP16-embed .pte")
     parser.add_argument("--kv-int4", action="store_true", help="Export 1-token KV-cached 8da4w INT4 + Int8-embed .pte")
+    parser.add_argument("--out-dir", type=Path, default=None, help="Override output directory for .pte and HF cache")
     parser.add_argument("--pairs", nargs="*", default=["de:en", "es:en", "es:de", "fr:en"])
     args = parser.parse_args()
+    if args.out_dir is not None:
+        ET_DIR = args.out_dir
+        ET_DIR.mkdir(parents=True, exist_ok=True)
     samples = {
         ("de", "en"): "Das Café ist direkt gegenüber geöffnet, also können wir drinnen warten, bis alle ankommen.",
+        ("en", "de"): "The cafe is open right across the street, so we can wait inside until everyone arrives.",
         ("es", "en"): "El café está abierto enfrente, así que podemos esperar dentro hasta que lleguen todos.",
         ("es", "de"): "El café está abierto enfrente, así que podemos esperar dentro hasta que lleguen todos.",
         ("fr", "en"): "Le café est ouvert juste en face, nous pouvons donc attendre à l'intérieur.",
+        ("en", "fr"): "The cafe is open right across the street, so we can wait inside until everyone arrives.",
         ("en", "es"): "The cafe is open right across the street, so we can wait inside until everyone arrives.",
+        ("ru", "en"): "Доброе утро, кафе открыто прямо напротив, мы можем подождать внутри.",
+        ("en", "ru"): "Good morning, the cafe is open right across the street, so we can wait inside.",
+        ("lt", "en"): "Labas rytas, kavinė atidaryta tiesiai priešais, galime palaukti viduje.",
+        ("en", "lt"): "Good morning, the cafe is open right across the street, so we can wait inside.",
+        ("it", "en"): "Buongiorno, il bar è aperto proprio di fronte, possiamo aspettare dentro.",
+        ("en", "it"): "Good morning, the cafe is open right across the street, so we can wait inside.",
     }
     for spec in args.pairs:
         src, tgt = spec.split(":")

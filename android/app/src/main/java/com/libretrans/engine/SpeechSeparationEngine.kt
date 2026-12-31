@@ -1,6 +1,7 @@
 package com.libretrans.engine
 
 import android.util.Log
+import com.libretrans.audio.OpusAudioEncoder
 import com.libretrans.audio.WavCodec
 import com.libretrans.domain.InterpreterSettings
 import com.libretrans.domain.RuntimeMode
@@ -300,6 +301,17 @@ class SpeechSeparationEngine(
         return decodeJsonStems(String(bodyBytes, Charsets.UTF_8), t0, base)
     }
 
+    private fun normalizeMixtureForServer(mixture16k: FloatArray): FloatArray {
+        val rms = rmsOf(mixture16k)
+        if (!rms.isFinite() || rms <= 1e-4f) return mixture16k
+        val gain = (0.08f / rms).coerceIn(0.25f, 4.0f)
+        if (gain in 0.85f..1.15f) return mixture16k
+        return FloatArray(mixture16k.size) { i ->
+            val v = mixture16k[i]
+            if (v.isFinite()) (v * gain).coerceIn(-0.90f, 0.90f) else 0f
+        }
+    }
+
     suspend fun separateOnlineMossFormer2(
         mixture16k: FloatArray,
         settings: InterpreterSettings,
@@ -307,8 +319,13 @@ class SpeechSeparationEngine(
     ): SeparationResult? = withContext(Dispatchers.IO) {
         if (mixture16k.size < 1600) return@withContext null
         val t0 = System.nanoTime()
+        val prepared = normalizeMixtureForServer(mixture16k)
+        val encodedUpload = OpusAudioEncoder.encodeForUpload(
+            pcm = prepared,
+            sampleRate = 16_000,
+            bitrateBps = OpusAudioEncoder.HIGH_FIDELITY_SPEECH_BITRATE_BPS,
+        )
         var cachedRawPcmBytes: ByteArray? = null
-        var cachedWavBytes: ByteArray? = null
         val acceptHeader = if (preferJson) "application/json" else "application/octet-stream, application/json"
 
         for (base in separatorCandidates(settings)) {
@@ -316,19 +333,27 @@ class SpeechSeparationEngine(
             val blockedUntil = unavailableHostsUntilMs[base] ?: 0L
             if (nowMs < blockedUntil) continue
 
-            val tryRawPcm = nowMs >= (rawPcmUnsupportedUntilMs[base] ?: 0L)
-            if (tryRawPcm) {
-                val pcmBytes = cachedRawPcmBytes ?: WavCodec.floatToPcm16LeBytes(mixture16k).also {
-                    cachedRawPcmBytes = it
+            val tryRawBody = nowMs >= (rawPcmUnsupportedUntilMs[base] ?: 0L)
+            if (tryRawBody) {
+                val (rawBytes, rawContentType) = if (encodedUpload.isOpus) {
+                    encodedUpload.bytes to encodedUpload.contentType
+                } else {
+                    val pcmBytes = cachedRawPcmBytes ?: WavCodec.floatToPcm16LeBytes(prepared).also {
+                        cachedRawPcmBytes = it
+                    }
+                    pcmBytes to "audio/pcm"
                 }
                 var fallbackToMultipart = false
                 val parsed = try {
-                    val req = Request.Builder()
+                    val reqBuilder = Request.Builder()
                         .url("$base/v1/audio/separate")
                         .header("Accept", acceptHeader)
-                        .header("X-Sample-Rate", "16000")
                         .withAuth(settings.apiKey)
-                        .post(pcmBytes.toRequestBody("audio/pcm".toMediaType()))
+                    if (!encodedUpload.isOpus) {
+                        reqBuilder.header("X-Sample-Rate", "16000")
+                    }
+                    val req = reqBuilder
+                        .post(rawBytes.toRequestBody(rawContentType.toMediaType()))
                         .build()
                     executeCancellable(req) { resp ->
                         when {
@@ -359,15 +384,12 @@ class SpeechSeparationEngine(
                 if (!fallbackToMultipart) continue
             }
 
-            val wavBytes = cachedWavBytes ?: WavCodec.encodePcm16Wav(mixture16k, 16_000).also {
-                cachedWavBytes = it
-            }
             val body = MultipartBody.Builder()
                 .setType(MultipartBody.FORM)
                 .addFormDataPart(
                     "file",
-                    "overlap.wav",
-                    wavBytes.toRequestBody("audio/wav".toMediaType()),
+                    "overlap.${encodedUpload.extension}",
+                    encodedUpload.bytes.toRequestBody(encodedUpload.contentType.toMediaType()),
                 )
                 .build()
             val parsed = try {

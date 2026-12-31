@@ -1,4 +1,5 @@
 pub mod defaults;
+pub mod gguf_mt;
 pub mod jni_abi;
 pub mod neutts;
 pub mod ort_diar;
@@ -1760,6 +1761,97 @@ pub unsafe extern "C" fn Java_com_libretrans_nativecore_LibreTransNative_nativeA
     jni_catch(
         || {
             let _ = with_session(handle, |sess| sess.aec_reset());
+        },
+        || (),
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_libretrans_nativecore_LibreTransNative_nativeGgufMtIsRuntimeAvailable(
+    env: JniEnv,
+    _class: JClass,
+    lib_dir: JString,
+) -> JBoolean {
+    jni_catch(
+        || {
+            let dir = jstring_to_string(env, lib_dir);
+            if crate::gguf_mt::is_runtime_available(dir.as_deref()) {
+                JNI_TRUE
+            } else {
+                JNI_FALSE
+            }
+        },
+        || JNI_FALSE,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_libretrans_nativecore_LibreTransNative_nativeGgufMtWarmUp(
+    env: JniEnv,
+    _class: JClass,
+    lib_dir: JString,
+    model_path: JString,
+    n_threads: JInt,
+) -> JString {
+    jni_catch(
+        || {
+            let dir = jstring_to_string(env, lib_dir);
+            let path = jstring_to_string(env, model_path).unwrap_or_default();
+            let json = crate::gguf_mt::warm_up_json(dir.as_deref(), &path, n_threads);
+            string_to_jstring(env, &json)
+        },
+        || string_to_jstring(env, "{\"ok\":false,\"error\":\"panic\"}"),
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_libretrans_nativecore_LibreTransNative_nativeGgufMtTranslate(
+    env: JniEnv,
+    _class: JClass,
+    lib_dir: JString,
+    model_path: JString,
+    src_code: JString,
+    src_name: JString,
+    tgt_code: JString,
+    tgt_name: JString,
+    text: JString,
+    n_threads: JInt,
+    max_tokens: JInt,
+) -> JString {
+    jni_catch(
+        || {
+            let dir = jstring_to_string(env, lib_dir);
+            let path = jstring_to_string(env, model_path).unwrap_or_default();
+            let s_code = jstring_to_string(env, src_code).unwrap_or_default();
+            let s_name = jstring_to_string(env, src_name).unwrap_or_default();
+            let t_code = jstring_to_string(env, tgt_code).unwrap_or_default();
+            let t_name = jstring_to_string(env, tgt_name).unwrap_or_default();
+            let txt = jstring_to_string(env, text).unwrap_or_default();
+            let json = crate::gguf_mt::translate_json(
+                dir.as_deref(),
+                &path,
+                &s_code,
+                &s_name,
+                &t_code,
+                &t_name,
+                &txt,
+                n_threads,
+                max_tokens,
+            );
+            string_to_jstring(env, &json)
+        },
+        || string_to_jstring(env, "{\"ok\":false,\"error\":\"panic\"}"),
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_libretrans_nativecore_LibreTransNative_nativeGgufMtClose(
+    _env: JniEnv,
+    _class: JClass,
+) {
+    jni_catch(
+        || {
+            crate::gguf_mt::close_runtime();
         },
         || (),
     )

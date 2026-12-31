@@ -24,11 +24,13 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ExpandLess
@@ -62,6 +64,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -89,21 +92,39 @@ import com.libretrans.domain.InterpreterSettings
 import com.libretrans.domain.JabraHeadsetStatus
 import com.libretrans.domain.JabraSpatialMode
 import com.libretrans.domain.LanguageOption
+import com.libretrans.domain.ModelDownloadPlan
+import com.libretrans.domain.ModelDownloadQueueState
 import com.libretrans.domain.ModelPackDescriptor
 import com.libretrans.domain.ModelPackState
+import com.libretrans.domain.ModelWarmupState
 import com.libretrans.domain.OfflineAsrModel
+import com.libretrans.domain.OfflineTranslationMode
 import com.libretrans.domain.OnlineTransport
+import com.libretrans.domain.RecordedSessionSummary
 import com.libretrans.domain.RuntimeMode
+import com.libretrans.domain.SessionReplayProgress
 import com.libretrans.domain.SpatialMixPolicy
 import com.libretrans.domain.SpeedQualityPreset
+import com.libretrans.domain.StorageStatus
 import com.libretrans.domain.ThemePreference
 import com.libretrans.engine.LoopbackResult
+import com.libretrans.engine.ModelRequirementsResolver
 import com.libretrans.nativecore.HostCapabilities
+import com.libretrans.ui.components.BuiltInModelsStrip
+import com.libretrans.ui.components.ModelReadinessCard
+import com.libretrans.ui.components.ModelStatusChip
+import com.libretrans.ui.components.ModelWarmupStrip
+import com.libretrans.ui.components.SettingsFloatingModelPrompt
+import com.libretrans.ui.components.formatByteCount
+import com.libretrans.ui.components.formatStorageMb
 import com.libretrans.ui.theme.LocalAcousticPalette
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.roundToInt
 
 private val JABRA_SELECTABLE_MODES = listOf(
@@ -149,14 +170,55 @@ fun SettingsScreen(
     onClearConversation: () -> Unit,
     feedbackCount: Int = 0,
     onSubmitFeedback: (FeedbackCategory, String) -> Unit = { _, _ -> },
+    modelDownloadPlan: ModelDownloadPlan = ModelRequirementsResolver.resolve(settings, modelPacks),
+    modelDownloadQueue: ModelDownloadQueueState = ModelDownloadQueueState(),
+    modelWarmupState: ModelWarmupState = ModelWarmupState(),
+    onWarmUpModels: () -> Unit = {},
+    storageStatus: StorageStatus = StorageStatus(),
+    onDownloadMissingModels: (Boolean) -> Unit = {},
+    onDownloadPacks: (List<String>) -> Unit = {},
+    onCancelModelDownloads: () -> Unit = {},
+    onCancelSingleModelDownload: (String) -> Unit = {},
+    onRetryFailedModelDownloads: () -> Unit = {},
+    recordedSessions: List<RecordedSessionSummary> = emptyList(),
+    sessionReplayProgress: SessionReplayProgress = SessionReplayProgress(),
+    onReplaySavedSession: (String) -> Unit = {},
+    onCancelSessionReplay: () -> Unit = {},
+    onExportSavedSession: (String, File, (Boolean) -> Unit) -> Unit = { _, _, cb -> cb(false) },
+    onDeleteSavedSession: (String) -> Unit = {},
+    onDeleteAllSavedSessions: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     BackHandler(onBack = onBack)
 
     var apiKeyVisible by remember { mutableStateOf(false) }
     var pendingImportPackId by remember { mutableStateOf<String?>(null) }
+    var pendingExportSessionId by remember { mutableStateOf<String?>(null) }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val exportSessionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/zip"),
+    ) { uri ->
+        val sid = pendingExportSessionId
+        pendingExportSessionId = null
+        if (uri != null && sid != null) {
+            val tmpZip = File(context.cacheDir, "${sid}.zip")
+            onExportSavedSession(sid, tmpZip) { ok ->
+                if (ok && tmpZip.isFile) {
+                    scope.launch(Dispatchers.IO) {
+                        runCatching {
+                            context.contentResolver.openOutputStream(uri)?.use { out ->
+                                tmpZip.inputStream().use { inp -> inp.copyTo(out) }
+                            }
+                        }
+                        runCatching { tmpZip.delete() }
+                    }
+                } else {
+                    runCatching { tmpZip.delete() }
+                }
+            }
+        }
+    }
     val importDocLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
@@ -181,11 +243,24 @@ fun SettingsScreen(
     }
 
     val palette = LocalAcousticPalette.current
+    val listState = rememberLazyListState()
     var activeDialog by remember { mutableStateOf<SettingsPickerDialog?>(null) }
     var packsExpanded by rememberSaveable { mutableStateOf(false) }
+    var savedSessionsExpanded by rememberSaveable { mutableStateOf(false) }
     var tuningExpanded by rememberSaveable { mutableStateOf(false) }
     var diagnosticsExpanded by rememberSaveable { mutableStateOf(false) }
     var showFeedbackDialog by remember { mutableStateOf(false) }
+    val initialTriggerReason = remember { modelDownloadPlan.triggerReason }
+    var dismissedTriggerReason by remember { mutableStateOf("") }
+    val isScrolledPastReadiness by remember(listState) {
+        derivedStateOf { listState.firstVisibleItemIndex > 3 }
+    }
+    val requiredPackIds = remember(modelDownloadPlan.requiredMissing) {
+        modelDownloadPlan.requiredMissing.map { it.id }.toSet()
+    }
+    val recommendedPackIds = remember(modelDownloadPlan.recommendedMissing) {
+        modelDownloadPlan.recommendedMissing.map { it.id }.toSet()
+    }
 
     val targetLangObj = remember(settings.targetLang) { LanguageOption.byCode(settings.targetLang) }
     val isPhoneOnly = settings.runtimeMode == RuntimeMode.OFFLINE_SME2
@@ -253,10 +328,14 @@ fun SettingsScreen(
         )
         HorizontalDivider(thickness = 1.dp, color = palette.hairline)
 
-        LazyColumn(
+        Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth(),
+        ) {
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(bottom = 28.dp),
         ) {
             item(key = "sec_translation") {
@@ -322,6 +401,86 @@ fun SettingsScreen(
                         modifier = Modifier.testTag("where_status_note"),
                     )
                 }
+            }
+
+            if (isPhoneOnly || settings.autoOfflineFallback) {
+                item(key = "pref_offline_mt_mode") {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "Offline translation",
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                            OfflineTranslationMode.entries.forEachIndexed { idx, mode ->
+                                SegmentedButton(
+                                    selected = settings.offlineTranslationMode == mode,
+                                    onClick = { onUpdateSettings { it.copy(offlineTranslationMode = mode) } },
+                                    shape = SegmentedButtonDefaults.itemShape(
+                                        index = idx,
+                                        count = OfflineTranslationMode.entries.size,
+                                    ),
+                                    modifier = Modifier.testTag("offline_mt_mode_${mode.id}"),
+                                ) {
+                                    Text(
+                                        text = when (mode) {
+                                            OfflineTranslationMode.FAST_PER_PAIR -> "Fast Per-Pair"
+                                            OfflineTranslationMode.UNIVERSAL_MULTILINGUAL -> "One Universal"
+                                        },
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                        Text(
+                            text = settings.offlineTranslationMode.summary,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.dimInk,
+                        )
+                    }
+                }
+            }
+
+            if (modelWarmupState.visible && modelWarmupState.stages.isNotEmpty()) {
+                item(key = "pref_model_warmup") {
+                    ModelWarmupStrip(
+                        state = modelWarmupState,
+                        showModelDetails = true,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                    )
+                }
+            }
+
+            item(key = "pref_model_readiness") {
+                ModelReadinessCard(
+                    plan = modelDownloadPlan,
+                    queue = modelDownloadQueue,
+                    storageStatus = storageStatus,
+                    onDownloadMissing = onDownloadMissingModels,
+                    onDownloadRecommendedOnly = {
+                        onDownloadPacks(modelDownloadPlan.recommendedMissing.map { it.id })
+                    },
+                    onCancelDownloads = onCancelModelDownloads,
+                    onRetryFailed = onRetryFailedModelDownloads,
+                    onOpenPacks = {
+                        packsExpanded = true
+                        scope.launch {
+                            val idx = listState.layoutInfo.totalItemsCount - 6
+                            if (idx > 0) {
+                                listState.animateScrollToItem(idx.coerceAtLeast(0))
+                            }
+                        }
+                    },
+                    onWarmUpModels = onWarmUpModels,
+                    isWarmingUp = modelWarmupState.active,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                )
             }
 
             if (!isPhoneOnly) {
@@ -459,6 +618,17 @@ fun SettingsScreen(
                 )
             }
 
+            item(key = "pref_skip_same_lang_speech") {
+                SwitchPreferenceRow(
+                    title = "Don’t speak over my language",
+                    summary = "Show text only when someone is already speaking your language",
+                    checked = settings.skipSameLanguageSpeech,
+                    enabled = settings.readAloud,
+                    onCheckedChange = { on -> onUpdateSettings { it.copy(skipSameLanguageSpeech = on) } },
+                    modifier = Modifier.testTag("skip_same_lang_speech_toggle"),
+                )
+            }
+
             item(key = "pref_spatial") {
                 SwitchPreferenceRow(
                     title = "Spatial 3D speaker placement",
@@ -500,6 +670,191 @@ fun SettingsScreen(
                     checked = settings.voiceCloningEnabled,
                     onCheckedChange = { on -> onUpdateSettings { it.copy(voiceCloningEnabled = on) } },
                 )
+            }
+
+            item(key = "pref_merge_prompts") {
+                SwitchPreferenceRow(
+                    title = "Voice merge suggestions",
+                    summary = "Ask whether a new voice sounds like an existing speaker",
+                    checked = settings.speakerMergePromptsEnabled,
+                    onCheckedChange = { on -> onUpdateSettings { it.copy(speakerMergePromptsEnabled = on) } },
+                    modifier = Modifier.testTag("merge_prompts_toggle"),
+                )
+            }
+
+            item(key = "div_sessions") { SectionDivider() }
+
+            item(key = "sec_sessions") {
+                SettingsCategoryHeader("Sessions & Evals")
+            }
+
+            item(key = "pref_record_sessions") {
+                SwitchPreferenceRow(
+                    title = "Record sessions for replay & evals",
+                    summary = "Store 16 kHz turn audio & transcripts on phone to retry later or export",
+                    checked = settings.recordSessionsForReplay,
+                    onCheckedChange = { on -> onUpdateSettings { it.copy(recordSessionsForReplay = on) } },
+                    modifier = Modifier.testTag("record_sessions_toggle"),
+                )
+            }
+
+            item(key = "pref_saved_sessions_header") {
+                val totalSessionBytes = remember(recordedSessions) {
+                    recordedSessions.sumOf { it.sizeBytes }
+                }
+                val summaryText = when {
+                    sessionReplayProgress.active -> sessionReplayProgress.statusLabel.ifBlank { "Replaying session…" }
+                    recordedSessions.isEmpty() -> "No saved sessions yet"
+                    else -> "${recordedSessions.size} saved · ${formatByteCount(totalSessionBytes)}"
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { savedSessionsExpanded = !savedSessionsExpanded }
+                        .padding(horizontal = 16.dp, vertical = 12.dp)
+                        .testTag("saved_sessions_header"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "Saved sessions",
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Text(
+                            text = summaryText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (sessionReplayProgress.active) palette.listening else palette.dimInk,
+                        )
+                    }
+                    Icon(
+                        imageVector = if (savedSessionsExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                        contentDescription = null,
+                        tint = palette.dimInk,
+                    )
+                }
+            }
+
+            if (savedSessionsExpanded) {
+                if (recordedSessions.isEmpty()) {
+                    item(key = "saved_sessions_empty") {
+                        Text(
+                            text = "Enable recording above to capture live turns as portable WAV + JSON eval bundles.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.dimInk,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                        )
+                    }
+                } else {
+                    items(recordedSessions, key = { "sess_${it.sessionId}" }) { session ->
+                        val dateLabel = remember(session.startedAtMs) {
+                            SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()).format(Date(session.startedAtMs))
+                        }
+                        val durSec = (session.totalAudioMs / 1000L).coerceAtLeast(1L)
+                        val isThisReplaying = sessionReplayProgress.active && sessionReplayProgress.sessionId == session.sessionId
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 5.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(palette.radarCard)
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = "$dateLabel · ${session.turnCount} turns · ${durSec}s",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.weight(1f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = formatByteCount(session.sizeBytes),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = palette.dimInk,
+                                )
+                            }
+                            val pairInfo = "${LanguageOption.byCode(session.sourceLang).shortCode} → ${LanguageOption.byCode(session.targetLang).shortCode}"
+                            Text(
+                                text = if (session.previewText.isNotBlank()) "$pairInfo · “${session.previewText}”" else pairInfo,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.dimInk,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                FilledTonalButton(
+                                    onClick = {
+                                        if (isThisReplaying) onCancelSessionReplay() else onReplaySavedSession(session.sessionId)
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                    modifier = Modifier.heightIn(min = 36.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = if (isThisReplaying) Icons.Rounded.Close else Icons.Rounded.PlayArrow,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(15.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(if (isThisReplaying) "Stop" else "Replay")
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        pendingExportSessionId = session.sessionId
+                                        exportSessionLauncher.launch("${session.sessionId}.zip")
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                    modifier = Modifier.heightIn(min = 36.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Download,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(15.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("Export .zip")
+                                }
+                                Spacer(modifier = Modifier.weight(1f))
+                                IconButton(
+                                    onClick = { onDeleteSavedSession(session.sessionId) },
+                                    modifier = Modifier.size(36.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.DeleteOutline,
+                                        contentDescription = "Delete session",
+                                        tint = palette.dimInk,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    if (recordedSessions.size > 1) {
+                        item(key = "saved_sessions_clear_all") {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 2.dp),
+                                horizontalArrangement = Arrangement.End,
+                            ) {
+                                TextButton(onClick = onDeleteAllSavedSessions) {
+                                    Text("Clear all saved sessions", color = palette.bargeIn)
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             item(key = "pref_motion") {
@@ -690,6 +1045,22 @@ fun SettingsScreen(
             }
 
             if (packsExpanded) {
+                item(key = "pref_packs_builtin") {
+                    BuiltInModelsStrip(
+                        builtInModels = modelDownloadPlan.builtInModels,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                    )
+                }
+                if (storageStatus.availableMb > 0 || storageStatus.modelsUsedMb > 0) {
+                    item(key = "pref_packs_storage") {
+                        Text(
+                            text = "${formatStorageMb(storageStatus.modelsUsedMb)} used by models · ${formatStorageMb(storageStatus.availableMb)} free on device",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = palette.dimInk,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
+                        )
+                    }
+                }
                 item(key = "pref_packs_url") {
                     OutlinedTextField(
                         value = settings.modelPackBaseUrl,
@@ -705,7 +1076,10 @@ fun SettingsScreen(
                 items(modelPacks, key = { "pack_${it.id}" }) { pack ->
                     ModelPackRow(
                         pack = pack,
+                        isRequiredForSettings = pack.id in requiredPackIds,
+                        isRecommendedForSettings = pack.id in recommendedPackIds,
                         onDownload = { onDownloadPack(pack.id) },
+                        onCancel = { onCancelSingleModelDownload(pack.id) },
                         onImport = {
                             pendingImportPackId = pack.id
                             importDocLauncher.launch(arrayOf("*/*"))
@@ -977,6 +1351,27 @@ fun SettingsScreen(
                     }
                 }
             }
+        }
+
+        val showFloatingPrompt = isScrolledPastReadiness &&
+            !modelDownloadQueue.active &&
+            modelDownloadPlan.requiredMissing.isNotEmpty() &&
+            modelDownloadPlan.triggerReason.isNotBlank() &&
+            modelDownloadPlan.triggerReason != initialTriggerReason &&
+            modelDownloadPlan.triggerReason != dismissedTriggerReason
+
+        androidx.compose.animation.AnimatedVisibility(
+            visible = showFloatingPrompt,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+        ) {
+            SettingsFloatingModelPrompt(
+                plan = modelDownloadPlan,
+                onDownloadAll = { onDownloadMissingModels(false) },
+                onDismiss = { dismissedTriggerReason = modelDownloadPlan.triggerReason },
+            )
+        }
         }
     }
 
@@ -1350,63 +1745,131 @@ private fun SingleChoiceListDialog(
 @Composable
 private fun ModelPackRow(
     pack: ModelPackDescriptor,
+    isRequiredForSettings: Boolean,
+    isRecommendedForSettings: Boolean,
     onDownload: () -> Unit,
+    onCancel: () -> Unit,
     onImport: () -> Unit,
     onDelete: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalAcousticPalette.current
-    Row(
+    Column(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
+            .clip(RoundedCornerShape(12.dp))
             .background(palette.radarCard)
             .padding(12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-            Text(
-                text = pack.title,
-                style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.onSurface,
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(modifier = Modifier.weight(1f).padding(end = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = pack.title,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                    text = pack.subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.dimInk,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.padding(top = 2.dp),
+                ) {
+                    ModelStatusChip(
+                        pack = pack,
+                        isRequiredForSettings = isRequiredForSettings,
+                        isRecommendedForSettings = isRecommendedForSettings,
+                    )
+                    Text(
+                        text = buildString {
+                            append(formatStorageMb(pack.diskMb))
+                            append(" · ")
+                            append("${pack.ramMb} MB RAM")
+                            if (pack.fileCount > 1) append(" · ${pack.fileCount} files")
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.dimInk,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            when (pack.state) {
+                ModelPackState.INSTALLED -> Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = Icons.Rounded.CheckCircle,
+                        contentDescription = "Installed",
+                        tint = palette.speaking,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    if (!pack.isBuiltIn) {
+                        IconButton(onClick = onDelete, modifier = Modifier.size(44.dp)) {
+                            Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete pack")
+                        }
+                    }
+                }
+                ModelPackState.QUEUED, ModelPackState.DOWNLOADING -> Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                    IconButton(onClick = onCancel, modifier = Modifier.size(40.dp)) {
+                        Icon(Icons.Rounded.Close, contentDescription = "Cancel download", modifier = Modifier.size(18.dp))
+                    }
+                }
+                ModelPackState.VERIFYING, ModelPackState.EXTRACTING -> {
+                    CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
+                }
+                ModelPackState.FAILED, ModelPackState.CHECKSUM_MISMATCH -> Row {
+                    IconButton(onClick = onImport, modifier = Modifier.size(44.dp)) {
+                        Icon(Icons.Rounded.FolderOpen, contentDescription = "Import from file")
+                    }
+                    IconButton(onClick = onDownload, modifier = Modifier.size(44.dp)) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = "Retry download", tint = palette.bargeIn)
+                    }
+                }
+                else -> Row {
+                    IconButton(onClick = onImport, modifier = Modifier.size(44.dp)) {
+                        Icon(Icons.Rounded.FolderOpen, contentDescription = "Import from file")
+                    }
+                    IconButton(onClick = onDownload, modifier = Modifier.size(44.dp)) {
+                        Icon(Icons.Rounded.Download, contentDescription = "Download pack")
+                    }
+                }
+            }
+        }
+        if (pack.state == ModelPackState.DOWNLOADING || pack.state == ModelPackState.VERIFYING || pack.state == ModelPackState.EXTRACTING) {
+            LinearProgressIndicator(
+                progress = { pack.progress.let { if (it.isFinite()) it.coerceIn(0f, 1f) else 0f } },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(5.dp)
+                    .clip(RoundedCornerShape(3.dp)),
+                color = palette.listening,
+                trackColor = palette.raisedControl,
             )
-            Text(
-                text = "${pack.diskMb} MB disk · ${pack.ramMb} MB RAM",
-                style = MaterialTheme.typography.bodySmall,
-                color = palette.dimInk,
-            )
-            if (pack.state == ModelPackState.DOWNLOADING) {
-                Spacer(modifier = Modifier.height(6.dp))
-                LinearProgressIndicator(
-                    progress = { pack.progress.let { if (it.isFinite()) it.coerceIn(0f, 1f) else 0f } },
-                    modifier = Modifier.fillMaxWidth(),
+            if (pack.totalBytes > 0L) {
+                Text(
+                    text = "${formatByteCount(pack.downloadedBytes)} / ${formatByteCount(pack.totalBytes)}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.dimInk,
                 )
             }
         }
-        when (pack.state) {
-            ModelPackState.INSTALLED -> Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    imageVector = Icons.Rounded.CheckCircle,
-                    contentDescription = "Installed",
-                    tint = palette.speaking,
-                    modifier = Modifier.size(20.dp),
-                )
-                IconButton(onClick = onDelete, modifier = Modifier.size(44.dp)) {
-                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete pack")
-                }
-            }
-            ModelPackState.DOWNLOADING, ModelPackState.VERIFYING -> {
-                CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
-            }
-            else -> Row {
-                IconButton(onClick = onImport, modifier = Modifier.size(44.dp)) {
-                    Icon(Icons.Rounded.FolderOpen, contentDescription = "Import from Downloads")
-                }
-                IconButton(onClick = onDownload, modifier = Modifier.size(44.dp)) {
-                    Icon(Icons.Rounded.Download, contentDescription = "Download pack")
-                }
-            }
+        val err = pack.errorMessage
+        if (!err.isNullOrBlank() && (pack.state == ModelPackState.FAILED || pack.state == ModelPackState.CHECKSUM_MISMATCH)) {
+            Text(
+                text = err,
+                style = MaterialTheme.typography.bodySmall,
+                color = palette.bargeIn,
+            )
         }
     }
 }

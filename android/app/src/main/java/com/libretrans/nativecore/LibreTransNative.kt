@@ -477,6 +477,32 @@ object LibreTransNative {
     private external fun nativeNeuttsClose()
 
     @JvmStatic
+    private external fun nativeGgufMtIsRuntimeAvailable(libDir: String?): Boolean
+
+    @JvmStatic
+    private external fun nativeGgufMtWarmUp(
+        libDir: String?,
+        modelPath: String,
+        nThreads: Int,
+    ): String
+
+    @JvmStatic
+    private external fun nativeGgufMtTranslate(
+        libDir: String?,
+        modelPath: String,
+        srcCode: String,
+        srcName: String,
+        tgtCode: String,
+        tgtName: String,
+        text: String,
+        nThreads: Int,
+        maxTokens: Int,
+    ): String
+
+    @JvmStatic
+    private external fun nativeGgufMtClose()
+
+    @JvmStatic
     private external fun nativePinThreadRole(role: Int): Boolean
 
     @JvmStatic
@@ -616,6 +642,53 @@ object LibreTransNative {
 
     fun neuttsClose() {
         if (loaded) runCatching { nativeNeuttsClose() }
+    }
+
+    fun ggufMtIsRuntimeAvailable(libDir: String? = null): Boolean =
+        if (loaded) runCatching { nativeGgufMtIsRuntimeAvailable(libDir) }.getOrDefault(false) else false
+
+    fun ggufMtWarmUp(
+        libDir: String?,
+        modelPath: String,
+        nThreads: Int = 4,
+    ): String = if (loaded) {
+        runCatching {
+            nativeGgufMtWarmUp(libDir, modelPath, nThreads)
+        }.getOrElse { "{\"ok\":false,\"error\":\"${it.message}\"}" }
+    } else {
+        "{\"ok\":false,\"error\":\"jni not loaded\"}"
+    }
+
+    fun ggufMtTranslate(
+        libDir: String?,
+        modelPath: String,
+        srcCode: String,
+        srcName: String,
+        tgtCode: String,
+        tgtName: String,
+        text: String,
+        nThreads: Int = 4,
+        maxTokens: Int = 128,
+    ): String = if (loaded) {
+        runCatching {
+            nativeGgufMtTranslate(
+                libDir,
+                modelPath,
+                srcCode,
+                srcName,
+                tgtCode,
+                tgtName,
+                text,
+                nThreads,
+                maxTokens,
+            )
+        }.getOrElse { "{\"ok\":false,\"error\":\"${it.message}\"}" }
+    } else {
+        "{\"ok\":false,\"error\":\"jni not loaded\"}"
+    }
+
+    fun ggufMtClose() {
+        if (loaded) runCatching { nativeGgufMtClose() }
     }
 
     fun evictSeparationSessions(maxIdleMs: Long = 0L): Int =

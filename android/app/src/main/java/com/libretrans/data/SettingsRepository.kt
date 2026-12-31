@@ -16,6 +16,7 @@ import com.libretrans.domain.BluetoothPolicyOption
 import com.libretrans.domain.EouEagerness
 import com.libretrans.domain.InterpreterSettings
 import com.libretrans.domain.OfflineAsrModel
+import com.libretrans.domain.OfflineTranslationMode
 import com.libretrans.domain.OnlineTransport
 import com.libretrans.domain.RuntimeMode
 import com.libretrans.domain.SpatialMixPolicy
@@ -45,6 +46,7 @@ class SettingsRepository(private val context: Context) {
         val HARD_CAP_TIMEOUT_MS = intPreferencesKey("hard_cap_timeout_ms")
         val ASR_CHUNK_WINDOW_MS = intPreferencesKey("asr_chunk_window_ms")
         val OFFLINE_ASR_MODEL = stringPreferencesKey("offline_asr_model")
+        val OFFLINE_TRANSLATION_MODE = stringPreferencesKey("offline_translation_mode")
         val POST_VAD_AGC = booleanPreferencesKey("post_vad_agc")
         val MT_BEAM_WIDTH = intPreferencesKey("mt_beam_width")
         val PREFIX_STABILITY_K = intPreferencesKey("prefix_stability_k")
@@ -63,6 +65,7 @@ class SettingsRepository(private val context: Context) {
         val TARGET_LANG = stringPreferencesKey("target_lang")
         val HEARD_LANGUAGES = stringPreferencesKey("heard_languages")
         val READ_ALOUD = booleanPreferencesKey("read_aloud")
+        val SKIP_SAME_LANG_SPEECH = booleanPreferencesKey("skip_same_lang_speech")
         val SHOW_ORIGINAL_WORDS = booleanPreferencesKey("show_original_words")
         val LARGE_TEXT = booleanPreferencesKey("large_text")
         val HAS_COMPLETED_SETUP = booleanPreferencesKey("has_completed_setup")
@@ -75,6 +78,8 @@ class SettingsRepository(private val context: Context) {
         val TABLE_STEREO_ASSIST = booleanPreferencesKey("table_stereo_assist")
         val AUTO_MANAGE_JABRA = booleanPreferencesKey("auto_manage_jabra")
         val OVERLAP_SEPARATION = booleanPreferencesKey("overlap_separation")
+        val SPEAKER_MERGE_PROMPTS = booleanPreferencesKey("speaker_merge_prompts")
+        val RECORD_SESSIONS_FOR_REPLAY = booleanPreferencesKey("record_sessions_for_replay")
     }
 
     val settingsFlow: Flow<InterpreterSettings> = context.settingsDataStore.data
@@ -101,6 +106,8 @@ class SettingsRepository(private val context: Context) {
             asrChunkWindowMs = p[Keys.ASR_CHUNK_WINDOW_MS] ?: defaults.asrChunkWindowMs,
             offlineAsrModel = OfflineAsrModel.entries.firstOrNull { it.id == p[Keys.OFFLINE_ASR_MODEL] }
                 ?: defaults.offlineAsrModel,
+            offlineTranslationMode = OfflineTranslationMode.entries.firstOrNull { it.id == p[Keys.OFFLINE_TRANSLATION_MODE] }
+                ?: defaults.offlineTranslationMode,
             postVadAgcEnabled = p[Keys.POST_VAD_AGC] ?: defaults.postVadAgcEnabled,
             mtBeamWidth = p[Keys.MT_BEAM_WIDTH] ?: defaults.mtBeamWidth,
             prefixStabilityK = p[Keys.PREFIX_STABILITY_K] ?: defaults.prefixStabilityK,
@@ -116,7 +123,9 @@ class SettingsRepository(private val context: Context) {
                 ?: defaults.bluetoothPolicy,
             allowLegacyScoFallback = p[Keys.ALLOW_SCO_FALLBACK] ?: defaults.allowLegacyScoFallback,
             thermalGuardEnabled = p[Keys.THERMAL_GUARD] ?: defaults.thermalGuardEnabled,
-            modelPackBaseUrl = p[Keys.MODEL_PACK_BASE_URL] ?: defaults.modelPackBaseUrl,
+            modelPackBaseUrl = p[Keys.MODEL_PACK_BASE_URL]
+                ?.takeIf { it.isNotBlank() && it != "http://127.0.0.1:1327/models" }
+                ?: defaults.modelPackBaseUrl,
             sourceLang = p[Keys.SOURCE_LANG] ?: defaults.sourceLang,
             targetLang = p[Keys.TARGET_LANG] ?: defaults.targetLang,
             heardLanguages = p[Keys.HEARD_LANGUAGES]
@@ -125,6 +134,7 @@ class SettingsRepository(private val context: Context) {
                 ?.filter { it.isNotEmpty() }
                 ?: defaults.heardLanguages,
             readAloud = p[Keys.READ_ALOUD] ?: defaults.readAloud,
+            skipSameLanguageSpeech = p[Keys.SKIP_SAME_LANG_SPEECH] ?: defaults.skipSameLanguageSpeech,
             showOriginalWords = p[Keys.SHOW_ORIGINAL_WORDS] ?: defaults.showOriginalWords,
             largeText = p[Keys.LARGE_TEXT] ?: defaults.largeText,
             hasCompletedSetup = p[Keys.HAS_COMPLETED_SETUP] ?: defaults.hasCompletedSetup,
@@ -139,6 +149,8 @@ class SettingsRepository(private val context: Context) {
             tableStereoAssistEnabled = p[Keys.TABLE_STEREO_ASSIST] ?: defaults.tableStereoAssistEnabled,
             autoManageJabraSpatial = p[Keys.AUTO_MANAGE_JABRA] ?: defaults.autoManageJabraSpatial,
             overlapSeparationEnabled = p[Keys.OVERLAP_SEPARATION] ?: defaults.overlapSeparationEnabled,
+            speakerMergePromptsEnabled = p[Keys.SPEAKER_MERGE_PROMPTS] ?: defaults.speakerMergePromptsEnabled,
+            recordSessionsForReplay = p[Keys.RECORD_SESSIONS_FOR_REPLAY] ?: defaults.recordSessionsForReplay,
         )
     }
 
@@ -156,6 +168,7 @@ class SettingsRepository(private val context: Context) {
             p[Keys.HARD_CAP_TIMEOUT_MS] = settings.hardCapTimeoutMs
             p[Keys.ASR_CHUNK_WINDOW_MS] = settings.asrChunkWindowMs
             p[Keys.OFFLINE_ASR_MODEL] = settings.offlineAsrModel.id
+            p[Keys.OFFLINE_TRANSLATION_MODE] = settings.offlineTranslationMode.id
             p[Keys.POST_VAD_AGC] = settings.postVadAgcEnabled
             p[Keys.MT_BEAM_WIDTH] = settings.mtBeamWidth
             p[Keys.PREFIX_STABILITY_K] = settings.prefixStabilityK
@@ -174,6 +187,7 @@ class SettingsRepository(private val context: Context) {
             p[Keys.TARGET_LANG] = settings.targetLang
             p[Keys.HEARD_LANGUAGES] = settings.heardLanguages.joinToString(",")
             p[Keys.READ_ALOUD] = settings.readAloud
+            p[Keys.SKIP_SAME_LANG_SPEECH] = settings.skipSameLanguageSpeech
             p[Keys.SHOW_ORIGINAL_WORDS] = settings.showOriginalWords
             p[Keys.LARGE_TEXT] = settings.largeText
             p[Keys.HAS_COMPLETED_SETUP] = settings.hasCompletedSetup
@@ -186,6 +200,8 @@ class SettingsRepository(private val context: Context) {
             p[Keys.TABLE_STEREO_ASSIST] = settings.tableStereoAssistEnabled
             p[Keys.AUTO_MANAGE_JABRA] = settings.autoManageJabraSpatial
             p[Keys.OVERLAP_SEPARATION] = settings.overlapSeparationEnabled
+            p[Keys.SPEAKER_MERGE_PROMPTS] = settings.speakerMergePromptsEnabled
+            p[Keys.RECORD_SESSIONS_FOR_REPLAY] = settings.recordSessionsForReplay
         }
     }
 }

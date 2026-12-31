@@ -78,6 +78,13 @@ class MainActivity : ComponentActivity() {
             val health by viewModel.connectionHealth.collectAsStateWithLifecycle()
             val loopback by viewModel.loopbackResult.collectAsStateWithLifecycle()
             val packs by viewModel.modelPacks.collectAsStateWithLifecycle()
+            val modelDownloadPlan by viewModel.modelDownloadPlan.collectAsStateWithLifecycle()
+            val modelDownloadQueue by viewModel.modelDownloadQueue.collectAsStateWithLifecycle()
+            val storageStatus by viewModel.storageStatus.collectAsStateWithLifecycle()
+            val offlineSwitchPromptPlan by viewModel.offlineSwitchPromptPlan.collectAsStateWithLifecycle()
+            val modelWarmupState by viewModel.modelWarmupState.collectAsStateWithLifecycle()
+            val recordedSessions by viewModel.recordedSessions.collectAsStateWithLifecycle()
+            val sessionReplayProgress by viewModel.sessionReplayProgress.collectAsStateWithLifecycle()
             val feedbackCount by viewModel.feedbackCount.collectAsStateWithLifecycle()
             val isInPip by isInPipState
             val hasMic by hasMicPermissionState
@@ -191,6 +198,27 @@ class MainActivity : ComponentActivity() {
                                 onClearConversation = viewModel::clearConversation,
                                 feedbackCount = feedbackCount,
                                 onSubmitFeedback = { cat, note -> viewModel.submitFeedback(cat, note, null) },
+                                modelDownloadPlan = modelDownloadPlan,
+                                modelDownloadQueue = modelDownloadQueue,
+                                modelWarmupState = modelWarmupState,
+                                onWarmUpModels = viewModel::warmUpModels,
+                                storageStatus = storageStatus,
+                                onDownloadMissingModels = viewModel::downloadMissingModels,
+                                onDownloadPacks = viewModel::downloadModelPacks,
+                                onCancelModelDownloads = viewModel::cancelModelDownloads,
+                                onCancelSingleModelDownload = viewModel::cancelSingleModelDownload,
+                                onRetryFailedModelDownloads = viewModel::retryFailedModelDownloads,
+                                recordedSessions = recordedSessions,
+                                sessionReplayProgress = sessionReplayProgress,
+                                onReplaySavedSession = { sessionId ->
+                                    showSettings = false
+                                    resumeListeningAfterSettings = false
+                                    viewModel.replaySavedSession(sessionId)
+                                },
+                                onCancelSessionReplay = viewModel::cancelSessionReplay,
+                                onExportSavedSession = viewModel::exportSavedSessionToFile,
+                                onDeleteSavedSession = viewModel::deleteSavedSession,
+                                onDeleteAllSavedSessions = viewModel::deleteAllSavedSessions,
                             )
                         } else {
                             LiveInterpreterScreen(
@@ -210,6 +238,14 @@ class MainActivity : ComponentActivity() {
                                 routeStatus = routeStatus,
                                 jabraStatus = jabraStatus,
                                 rmsLevelFlow = viewModel.rmsLevel,
+                                offlineSwitchPromptPlan = offlineSwitchPromptPlan,
+                                modelDownloadQueue = modelDownloadQueue,
+                                modelWarmupState = modelWarmupState,
+                                storageStatus = storageStatus,
+                                onDownloadMissingModels = viewModel::downloadMissingModels,
+                                onCancelModelDownloads = viewModel::cancelModelDownloads,
+                                onRetryFailedModelDownloads = viewModel::retryFailedModelDownloads,
+                                onDismissOfflineSwitchPrompt = viewModel::dismissOfflineSwitchPrompt,
                                 hasMicPermission = hasMic,
                                 onRequestPermissions = ::requestRequiredPermissions,
                                 onToggleListening = viewModel::toggleListening,
@@ -227,6 +263,9 @@ class MainActivity : ComponentActivity() {
                                 onResolveMergePrompt = viewModel::resolveMergePrompt,
                                 onSkipMergePrompt = viewModel::skipMergePrompt,
                                 onClearAllMergePrompts = viewModel::clearAllMergePrompts,
+                                onDismissMergePromptsForSession = viewModel::dismissMergePromptsForSession,
+                                sessionReplayProgress = sessionReplayProgress,
+                                onCancelSessionReplay = viewModel::cancelSessionReplay,
                                 onToggleFocusSpeaker = viewModel::toggleFocusSpeaker,
                                 onSetTwelveOClock = viewModel::setTwelveOClock,
                                 onSubmitFeedback = viewModel::submitFeedback,

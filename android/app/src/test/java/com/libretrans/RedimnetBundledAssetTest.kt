@@ -12,6 +12,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.File
@@ -247,7 +248,7 @@ class RedimnetBundledAssetTest {
         val bundled = bundledAssetFile()
         val manifestFile = File(root, "bench/multi_speaker/degraded_variants.json")
         assertTrue("Bundled ONNX must exist", bundled.isFile)
-        assertTrue("Multi-speaker benchmark manifest must exist", manifestFile.isFile)
+        assumeTrue("Optional multi-speaker benchmark manifest required at ${manifestFile.absolutePath}", manifestFile.isFile)
 
         val arr = JSONArray(manifestFile.readText())
         val allClips = ArrayList<BenchClip>(arr.length())

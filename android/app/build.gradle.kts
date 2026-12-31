@@ -13,8 +13,8 @@ android {
         applicationId = "com.libretrans.interpreter"
         minSdk = 28
         targetSdk = 36
-        versionCode = 5
-        versionName = "0.5.0"
+        versionCode = 11
+        versionName = "0.9.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
@@ -158,4 +158,6 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.1")
     testImplementation("org.json:json:20240303")
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
+    androidTestImplementation("androidx.test:runner:1.6.2")
 }

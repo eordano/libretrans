@@ -132,6 +132,8 @@ class NeuTtsEngine(
     fun isModelInstalled(): Boolean =
         resolveModelFile(BACKBONE_FILE) != null && resolveModelFile(DECODER_FILE) != null
 
+    fun isLoaded(): Boolean = warmedUp
+
     fun isEncoderInstalled(): Boolean = resolveModelFile(ENCODER_FILE) != null
 
     fun isAvailableForLanguage(lang: String): Boolean {
@@ -186,11 +188,12 @@ class NeuTtsEngine(
         transcript: String,
         sourceLang: String,
         nThreads: Int = 0,
+        forceUpgrade: Boolean = false,
     ): Boolean {
-        if (speakerId < 0 || pcm16k.size < 48_000 || transcript.isBlank()) return false
+        if (speakerId < 0 || pcm16k.size < 40_000 || transcript.isBlank()) return false
         val iso = sourceLang.lowercase().substringBefore('-').substringBefore('_')
         if (iso !in SUPPORTED_LANGUAGES) return false
-        if (clonedVoicesBySpeaker.containsKey(speakerId)) return true
+        if (!forceUpgrade && clonedVoicesBySpeaker.containsKey(speakerId)) return true
         val backbone = resolveModelFile(BACKBONE_FILE) ?: return false
         val decoder = resolveModelFile(DECODER_FILE) ?: return false
         val encoder = resolveModelFile(ENCODER_FILE) ?: return false
@@ -202,8 +205,18 @@ class NeuTtsEngine(
             if (!dataDir.isDirectory) return false
             clonedDir.mkdirs()
             val maxSamples = 128_000
-            val clipped = if (pcm16k.size > maxSamples) pcm16k.copyOfRange(0, maxSamples) else pcm16k
+            val rawSlice = if (pcm16k.size > maxSamples) pcm16k.copyOfRange(0, maxSamples) else pcm16k
+            var sumSq = 0.0
+            for (v in rawSlice) sumSq += (v * v).toDouble()
+            val rms = kotlin.math.sqrt(sumSq / rawSlice.size.coerceAtLeast(1)).toFloat()
+            val clipped = if (rms.isFinite() && rms > 1e-4f) {
+                val gain = (0.12f / rms).coerceIn(0.35f, 5.0f)
+                FloatArray(rawSlice.size) { i -> (rawSlice[i] * gain).coerceIn(-0.95f, 0.95f) }
+            } else {
+                rawSlice
+            }
             val outMtv = File(clonedDir, "spk_$speakerId.mtv")
+            val tmpMtv = File(clonedDir, "spk_${speakerId}_${System.nanoTime()}.mtv.tmp")
             val raw = LibreTransNative.neuttsCreateVoice(
                 libDir = libDir,
                 backbonePath = backbone.absolutePath,
@@ -214,17 +227,23 @@ class NeuTtsEngine(
                 sampleRate = 16_000,
                 transcript = transcript.trim(),
                 language = iso,
-                outMtvPath = outMtv.absolutePath,
+                outMtvPath = tmpMtv.absolutePath,
                 nThreads = if (warmedUp) 0 else nThreads,
             )
             val obj = runCatching { JSONObject(raw) }.getOrNull()
-            if (obj?.optBoolean("ok", false) == true && outMtv.isFile) {
+            if (obj?.optBoolean("ok", false) == true && tmpMtv.isFile) {
                 if (voiceGeneration.get() != startGlobalGen ||
                     (speakerGenerations[speakerId] ?: 0L) != startSpeakerGen
                 ) {
-                    runCatching { outMtv.delete() }
+                    runCatching { tmpMtv.delete() }
                     return false
                 }
+                if (outMtv.exists()) runCatching { outMtv.delete() }
+                if (!tmpMtv.renameTo(outMtv)) {
+                    runCatching { tmpMtv.copyTo(outMtv, overwrite = true) }
+                    runCatching { tmpMtv.delete() }
+                }
+                if (!outMtv.isFile) return false
                 clonedVoicesBySpeaker[speakerId] = VoiceSpec(
                     mtvPath = outMtv.absolutePath,
                     transcript = transcript.trim(),
@@ -232,10 +251,11 @@ class NeuTtsEngine(
                 )
                 Log.i(
                     TAG,
-                    "On-device cloned voice for Speaker ${speakerId + 1} ($iso) in ${obj.optLong("elapsed_ms", 0L)}ms (warnings=${obj.optInt("warnings", 0)})",
+                    "On-device cloned voice for Speaker ${speakerId + 1} ($iso, upgrade=$forceUpgrade) in ${obj.optLong("elapsed_ms", 0L)}ms (warnings=${obj.optInt("warnings", 0)})",
                 )
                 return true
             }
+            runCatching { tmpMtv.delete() }
             Log.w(TAG, "On-device voice clone failed for Speaker ${speakerId + 1}: $raw")
             return false
         } finally {

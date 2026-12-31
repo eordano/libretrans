@@ -37,6 +37,13 @@ class LibreTransViewModel(application: Application) : AndroidViewModel(applicati
     val connectionHealth = coordinator.connectionHealth
     val loopbackResult = coordinator.loopbackResult
     val modelPacks = coordinator.modelPacks
+    val modelDownloadPlan = coordinator.modelDownloadPlan
+    val modelDownloadQueue = coordinator.modelDownloadQueue
+    val storageStatus = coordinator.storageStatus
+    val offlineSwitchPromptPlan = coordinator.offlineSwitchPromptPlan
+    val modelWarmupState = coordinator.modelWarmupState
+    val recordedSessions = coordinator.recordedSessions
+    val sessionReplayProgress = coordinator.sessionReplayProgress
     val snackbarEvents = coordinator.snackbarEvents
     val hostCapabilities = coordinator.hostCapabilities
 
@@ -62,6 +69,14 @@ class LibreTransViewModel(application: Application) : AndroidViewModel(applicati
     fun skipMergePrompt(candidateId: Int, existingId: Int) =
         coordinator.skipMergePrompt(candidateId, existingId)
     fun clearAllMergePrompts() = coordinator.clearAllMergePrompts()
+    fun dismissMergePromptsForSession() = coordinator.dismissMergePromptsForSession()
+    fun refreshRecordedSessions() = coordinator.refreshRecordedSessions()
+    fun replaySavedSession(sessionId: String) = coordinator.replaySavedSession(sessionId)
+    fun cancelSessionReplay() = coordinator.cancelSessionReplay()
+    fun exportSavedSessionToFile(sessionId: String, destFile: File, onComplete: (Boolean) -> Unit = {}) =
+        coordinator.exportSavedSessionToFile(sessionId, destFile, onComplete)
+    fun deleteSavedSession(sessionId: String) = coordinator.deleteSavedSession(sessionId)
+    fun deleteAllSavedSessions() = coordinator.deleteAllSavedSessions()
     fun toggleListening() = coordinator.toggleListening()
     fun startListening() = coordinator.startListening(isReplyAloud = false)
     fun stopListening() = coordinator.stopListening()
@@ -80,6 +95,15 @@ class LibreTransViewModel(application: Application) : AndroidViewModel(applicati
     fun runFleursLoopback(pairKey: String) =
         coordinator.runBuiltInFleursLoopback(pairKey)
     fun downloadModelPack(packId: String) = coordinator.downloadModelPack(packId)
+    fun downloadMissingModels(includeRecommended: Boolean = false) =
+        coordinator.downloadMissingModels(includeRecommended)
+    fun downloadModelPacks(packIds: List<String>) = coordinator.downloadModelPacks(packIds)
+    fun cancelModelDownloads() = coordinator.cancelModelDownloads()
+    fun cancelSingleModelDownload(packId: String) = coordinator.cancelSingleModelDownload(packId)
+    fun retryFailedModelDownloads() = coordinator.retryFailedModelDownloads()
+    fun dismissOfflineSwitchPrompt() = coordinator.dismissOfflineSwitchPrompt()
+    fun warmUpModels() = coordinator.warmUpModels()
+    fun refreshStorageStatus() = coordinator.refreshStorageStatus()
     fun importModelPack(packId: String, file: File) = coordinator.importModelPack(packId, file)
     fun deleteModelPack(packId: String) = coordinator.deleteModelPack(packId)
     fun submitFeedback(category: FeedbackCategory, note: String, turnId: String? = null) =

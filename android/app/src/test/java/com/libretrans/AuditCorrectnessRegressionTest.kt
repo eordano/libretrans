@@ -4,6 +4,7 @@ import com.libretrans.audio.VoiceSnippetExtractor
 import com.libretrans.engine.OfflineSme2Engine
 import com.libretrans.engine.OnlineSpeachesEngine
 import com.libretrans.engine.ExecuTorchMarianMt
+import com.libretrans.engine.SherpaLocalDiarizer
 import com.libretrans.nativecore.LibreTransNative
 import com.libretrans.nativecore.NativeSessionHandle
 import org.junit.Assert.assertEquals
@@ -179,5 +180,43 @@ class AuditCorrectnessRegressionTest {
             assertTrue("Expected JNI AEC ERLE >= 12 dB, got $erleDb dB", erleDb >= 12.0)
             session.aecReset()
         }
+    }
+
+    @Test
+    fun diarizerCleanCoreSubtractsInteriorAndFullCoverOverlapsExactly() {
+        val sr = 16_000
+        val pcm = FloatArray(10 * sr) { i ->
+            if (i in (3 * sr) until (5 * sr)) -0.90f else 0.25f
+        }
+        val slices = SherpaLocalDiarizer.mergeAdjacentSameSpeaker(
+            rawSegments = listOf(
+                Triple(0, 10 * sr, 0),
+                Triple(3 * sr, 5 * sr, 1),
+            ),
+            pcm16k = pcm,
+        )
+        assertEquals(2, slices.size)
+        val spk0 = slices.first { it.localSpeaker == 0 }
+        val spk1 = slices.first { it.localSpeaker == 1 }
+
+        assertTrue("Speaker 0 core should be non-empty", spk0.corePcm16k.size >= 48_000)
+        for (v in spk0.corePcm16k) {
+            assertTrue("Interior interrupter audio leaked into Speaker 0 clean core: $v", v >= 0f)
+        }
+        assertTrue("Speaker 0 overlapRatio should reflect ~20% interior overlap, got ${spk0.overlapRatio}", spk0.overlapRatio in 0.18f..0.24f)
+        assertTrue("Fully covered interrupter must have overlapRatio >= 0.99f, got ${spk1.overlapRatio}", spk1.overlapRatio >= 0.99f)
+        assertEquals("Fully covered interrupter must not emit contaminated clean core", 0, spk1.corePcm16k.size)
+    }
+
+    @Test
+    fun perSpeakerStickyLidProtectsShortInterruptionsInMultilingualDebate() {
+        val resolved = OfflineSme2Engine.detectSpokenLangFromTranscript(
+            transcript = "1, 2, 3...",
+            candidates = listOf("de", "es", "fr", "en"),
+            tgtLang = "en",
+            stickyForeignLang = "es",
+            speakerStickyLang = "de",
+        )
+        assertEquals("Short ambiguous interruption should respect per-speaker sticky language", "de", resolved)
     }
 }

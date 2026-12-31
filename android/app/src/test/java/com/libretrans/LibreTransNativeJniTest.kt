@@ -5,6 +5,7 @@ import com.libretrans.domain.InterpreterSettings
 import com.libretrans.domain.RuntimeMode
 import com.libretrans.engine.SherpaLocalDiarizer
 import com.libretrans.engine.SpeechSeparationEngine
+import com.libretrans.engine.UniversalGgufMtEngine
 import com.libretrans.nativecore.LibreTransNative
 import com.libretrans.nativecore.NativeSessionHandle
 import kotlinx.coroutines.runBlocking
@@ -454,6 +455,88 @@ class LibreTransNativeJniTest {
             val split = sess.createExplicitSpeaker(embFr, frSlice)
             assertTrue(split.isNew)
             assertTrue(split.speakerId > b1.speakerId)
+        }
+    }
+
+    @Test
+    fun universalGgufMtTranslatesRealPairsViaJni() {
+        val libDir = File("build/native-host").takeIf { File(it, "liblibretrans_gguf_mt.so").isFile }?.absolutePath
+            ?: System.getProperty("java.library.path")
+                ?.split(File.pathSeparator)
+                ?.firstOrNull { File(it, "liblibretrans_gguf_mt.so").isFile }
+        assertNotNull("Host liblibretrans_gguf_mt.so must be present in native-host", libDir)
+        assertTrue(
+            "liblibretrans_gguf_mt.so must load via JNI dlopen",
+            LibreTransNative.ggufMtIsRuntimeAvailable(libDir),
+        )
+
+        val localModelsRoot = File("models")
+        val hyMtFile = File(localModelsRoot, "hymt/Hy-MT2-1.8B-Q4_K_M.gguf")
+        val gemmaFile = File(localModelsRoot, "translategemma/translategemma-4b-it.Q4_K_M.gguf")
+        if (!hyMtFile.isFile || !gemmaFile.isFile) return
+
+        UniversalGgufMtEngine(localModelsRoot, libDirOverride = libDir).use { engine ->
+            assertTrue(engine.isAvailable())
+
+            // HY-MT2 1.8B Q4_K_M (auto-selected for DE, ES, RU <-> EN)
+            assertTrue(engine.warmUp("de", "en", nThreads = 8))
+
+            val tDe = System.nanoTime()
+            val deEn = engine.translate("Guten Morgen, der Zug fährt um 8:15 Uhr ab.", "de", "en", nThreads = 8)
+            val deMs = (System.nanoTime() - tDe) / 1_000_000L
+            assertNotNull(deEn)
+            val deEnText = deEn.orEmpty()
+            println("JNI HY-MT2 [de->en] (${deMs}ms): $deEnText")
+            assertTrue("Expected 'morning' or 'train' in '$deEnText'", deEnText.contains("train", ignoreCase = true))
+            assertTrue("Expected '8:15' in '$deEnText'", deEnText.contains("8:15"))
+
+            fun hasNegation(s: String): Boolean =
+                s.contains("not", ignoreCase = true) ||
+                    s.contains("n't", ignoreCase = true) ||
+                    s.contains("n\u2019t", ignoreCase = true)
+
+            val tEs = System.nanoTime()
+            val esEn = engine.translate("María no compró tres billetes ayer.", "es", "en", nThreads = 8)
+            val esMs = (System.nanoTime() - tEs) / 1_000_000L
+            val esEnText = esEn.orEmpty()
+            println("JNI HY-MT2 [es->en] (${esMs}ms): $esEnText")
+            assertTrue("Expected negation in '$esEnText'", hasNegation(esEnText))
+            assertTrue("Expected 'tickets' in '$esEnText'", esEnText.contains("ticket", ignoreCase = true))
+
+            val tRu = System.nanoTime()
+            val ruEn = engine.translate("Анна не приедет в Вильнюс завтра.", "ru", "en", nThreads = 8)
+            val ruMs = (System.nanoTime() - tRu) / 1_000_000L
+            val ruEnText = ruEn.orEmpty()
+            println("JNI HY-MT2 [ru->en] (${ruMs}ms): $ruEnText")
+            assertTrue("Expected 'Vilnius' in '$ruEnText'", ruEnText.contains("Vilnius", ignoreCase = true))
+            assertTrue("Expected negation in '$ruEnText'", hasNegation(ruEnText))
+
+            val tEnRu = System.nanoTime()
+            val enRu = engine.translate("The meeting is at 10 AM tomorrow.", "en", "ru", nThreads = 8)
+            val enRuMs = (System.nanoTime() - tEnRu) / 1_000_000L
+            val enRuText = enRu.orEmpty()
+            println("JNI HY-MT2 [en->ru] (${enRuMs}ms): $enRuText")
+            assertTrue("Expected Cyrillic output in '$enRuText'", enRuText.any { it in '\u0400'..'\u04FF' })
+            assertTrue("Expected '10' in '$enRuText'", enRuText.contains("10"))
+
+            // TranslateGemma 4B IT Q4_K_M (auto-selected for Lithuanian lt <-> en)
+            assertEquals("TranslateGemma 4B", engine.activeModelLabel("lt", "en"))
+            assertTrue(engine.warmUp("lt", "en", nThreads = 8))
+
+            val tLtEn = System.nanoTime()
+            val ltEn = engine.translate("Jonas nepirko dviejų bilietų į Kauną.", "lt", "en", nThreads = 8)
+            val ltEnMs = (System.nanoTime() - tLtEn) / 1_000_000L
+            val ltEnText = ltEn.orEmpty()
+            println("JNI TranslateGemma [lt->en] (${ltEnMs}ms): $ltEnText")
+            assertTrue("Expected 'Kaunas' in '$ltEnText'", ltEnText.contains("Kaunas", ignoreCase = true))
+            assertTrue("Expected negation in '$ltEnText'", hasNegation(ltEnText))
+
+            val tEnLt = System.nanoTime()
+            val enLt = engine.translate("Good morning, how are you?", "en", "lt", nThreads = 8)
+            val enLtMs = (System.nanoTime() - tEnLt) / 1_000_000L
+            val enLtText = enLt.orEmpty()
+            println("JNI TranslateGemma [en->lt] (${enLtMs}ms): $enLtText")
+            assertTrue("Expected 'Labas' in '$enLtText'", enLtText.contains("Labas", ignoreCase = true))
         }
     }
 }
